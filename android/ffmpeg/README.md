@@ -85,3 +85,56 @@ packaging {
 
 版本回退：git 历史中的 2018 三文件可直接 checkout 回来（运行时版本门控对两种构建
 都正确——旧内核自动摘除 `independent_segments`）。
+
+---
+
+# Android 内置 ffmpeg（bytevc2 转码专用，12-02 新增）
+
+红果部分分集下发字节自研编码 `bytevc2`（开源 mpv/ffmpeg 内核无解码器）。
+`native/bridge/core/bytec2.go` 用本目录的 bvc2 版 ffmpeg 先解密再转 H.264/AAC。
+
+**与上面的投屏中继 ffmpeg 严格分开，不可互换**：
+
+| | 投屏中继 `libffmpeg.so` | 转码专用 `libbvc2ffmpeg.so` |
+|---|---|---|
+| 用途 | 加密分集投屏（HLS 中继） | bytevc2 本地转码 |
+| 协议 | http(s) + file + pipe | **仅 file + pipe**（无网络栈） |
+| 输出 | HLS（m3u8/ts） | mp4（H.264/AAC） |
+| 解码器 | hevc/h264/aac 等 | **bvc2/vvc/aac** |
+| 查找函数 | `findFFmpeg()` | `findBytevc2FFmpeg()` |
+
+## 仓库内位置
+
+```
+android/ffmpeg/libbvc2ffmpeg-arm64-v8a.so    # 6,497,432 B
+android/ffmpeg/libbvc2ffmpeg-armeabi-v7a.so  # 5,549,856 B
+android/ffmpeg/libbvc2ffmpeg-x86_64.so       # 7,860,952 B
+```
+
+`scripts/build_native.py --android` 会复制成 `jniLibs/<abi>/libbvc2ffmpeg.so`；
+`findBytevc2FFmpeg()` 通过 `nativeLibraryDir()` 找到它。
+
+## 来源
+
+自建脚本：`scripts/build_android_bvc2_ffmpeg.sh`（MSYS2 bash + NDK r28 交叉编译）。
+
+| 组件 | 版本/提交 | 说明 |
+|---|---|---|
+| librempeg | `3c6e03253f529ce4ff6c2c7740b4507cff29ffff`（2026-12-02 主线 HEAD） | 自带 `ff_bvc2_decoder`，无需补丁；比社区旧版 `cb1f8f3` 新 |
+| x264 | `b35605ace3ddf7c1a5d67a2eb553f034aef41d55` | 静态 .a，三 ABI 均禁 asm（交叉工具链 asm 链风险高） |
+| NDK | r28c (28.2.13676358) | API 24 |
+
+configure 关键项：`--disable-everything --disable-network --enable-protocol=file,pipe
+--enable-demuxer=mov --enable-muxer=mp4 --enable-decoder=bvc2,vvc,aac
+--enable-encoder=libx264,aac --enable-agpl --enable-gpl --enable-version3`。
+
+## SHA256
+
+| ABI | SHA256 | 大小 |
+|---|---|---|
+| arm64-v8a | `0ba0385098fc5aab89289f822d44c953a43a5527ab3c09ff3890a02beeecb56c` | 6,497,432 B |
+| armeabi-v7a | `fcf7f63a351e838bfeb0ce254219449c30fe1f81085f0d508fe7b4af93a7ffb8` | 5,549,856 B |
+| x86_64 | `ef470b4919e355e95c3eb281520a928d9ac0bcf9ac59a2bdb4e5cc06217651e4` | 7,860,952 B |
+
+自检方式：Android ELF 不能在 Windows host 执行，脚本用 `llvm-strings` 静态检查
+`bvc2` / `libx264` / `decryption_key` 三个标志。

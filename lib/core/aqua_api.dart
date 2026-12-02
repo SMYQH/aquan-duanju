@@ -205,6 +205,7 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
     String referer = '',
     required String episodeId,
     int durationSec = 0,
+    String cacheDir = '',
   }) async {
     final r = await _client.call('transcodeBytevc2', [
       jsonEncode({
@@ -215,6 +216,8 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
         'referer': referer,
         'episodeId': episodeId,
         'durationSec': durationSec,
+        // Android 没有 TMPDIR：必须由 Dart 传 path_provider 可写目录。
+        'cacheDir': cacheDir,
       }),
     ]);
     return _map(r);

@@ -24,6 +24,7 @@ import '../core/danmaku/danmaku_repository.dart';
 import '../core/auto_retry.dart';
 import '../core/cast/cast_diagnostics.dart';
 import '../core/cast/cast_feature_flags.dart';
+import '../core/cast/relay_dirs.dart';
 import '../core/error_log.dart';
 import '../core/aqua_error.dart';
 import '../core/last_route.dart';
@@ -2385,10 +2386,12 @@ class _PlayerScreenState extends State<PlayerScreen>
         url: source.url,
         backupUrl: source.backupUrl,
         decKey: result.contentKey!.key,
-        userAgent: '', // 签名直链通常不校验 UA；Go 侧 relayInputArgs 会按需补
+        userAgent: '', // 直链通常不校验 UA；Go 下载侧有 UA 兜底
         referer: '',
         episodeId: episode.id,
         durationSec: result.playback.durationSeconds,
+        // Android 没有 TMPDIR，必须给可写目录（与投屏中继同一口径）。
+        cacheDir: await RelayDirs.workDir() ?? '',
       );
       final fileUrl = r['fileUrl'] as String? ?? '';
       if (fileUrl.isEmpty) return null;

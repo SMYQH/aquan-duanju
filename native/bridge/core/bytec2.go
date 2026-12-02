@@ -56,6 +56,9 @@ type bytevc2Options struct {
 	Referer   string `json:"referer"`
 	EpisodeID string `json:"episodeId"`
 	Duration  int    `json:"durationSec"`
+	// CacheDir 是转码产物目录（Dart 传 path_provider 临时目录）。
+	// Android 没有 TMPDIR / 可用的 UserCacheDir，必须由调用方给可写目录。
+	CacheDir string `json:"cacheDir"`
 }
 
 type bytevc2Result struct {
@@ -116,7 +119,7 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 	key := bytevc2CacheKey(o)
 
 	// 缓存目录：设备档案同级 bytevc2-cache（由 profilePath 推导，与 castrelay 一致）。
-	dir, err := bytevc2CacheDir()
+	dir, err := bytevc2CacheDir(o.CacheDir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: cache dir: %v", ErrBytevc2Failed, err)
 	}
@@ -336,16 +339,32 @@ func downloadOneBytevc2Source(ctx context.Context, raw string, o bytevc2Options)
 	return name, nil
 }
 
-func bytevc2CacheDir() (string, error) {
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
+// bytevc2CacheDir 解析转码产物目录。
+// 优先用调用方给的可写目录（Dart 的 path_provider 临时目录，Android 必需），
+// 其次 os.UserCacheDir()，最后 os.TempDir()——任一成功即可。
+func bytevc2CacheDir(preferred string) (string, error) {
+	var bases []string
+	if preferred != "" {
+		bases = append(bases, preferred)
 	}
-	dir := filepath.Join(base, "aquan-duanju", "bytevc2-cache")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		bases = append(bases, base)
 	}
-	return dir, nil
+	bases = append(bases, os.TempDir())
+
+	var lastErr error
+	for _, base := range bases {
+		dir := filepath.Join(base, "bytevc2-cache")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			lastErr = err
+			continue
+		}
+		return dir, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no writable cache dir")
+	}
+	return "", lastErr
 }
 
 // findBytevc2FFmpeg 只认**带 bvc2 解码器**的转码专用二进制，与投屏中继用的
@@ -353,12 +372,22 @@ func bytevc2CacheDir() (string, error) {
 //   - 中继需要 http 输入 + HLS 输出，而 bvc2 精简构建没有网络栈与 HLS muxer；
 //   - 反过来普通 ffmpeg 不认识 bvc2，会报 "no decoder found for: none"。
 //
-// 查找顺序：AQUAN_BVC2_FFMPEG → exe 同目录 bvc2-ffmpeg.exe（Release 分发名）
-// → AQUAN_FFMPEG（测试可指向 bvc2 版）→ exe 同目录 ffmpeg.exe（兼容旧布局）
-// → PATH。
+// 查找顺序：AQUAN_BVC2_FFMPEG → Android nativeLibraryDir/libbvc2ffmpeg.so
+// → exe 同目录 bvc2-ffmpeg.exe（Release 分发名）→ AQUAN_FFMPEG（测试可指向
+// bvc2 版）→ exe 同目录 ffmpeg.exe（兼容旧布局）→ PATH。
 func findBytevc2FFmpeg() (string, error) {
 	if p := os.Getenv("AQUAN_BVC2_FFMPEG"); isExecutableFile(p) {
 		return p, nil
+	}
+	// Android：二进制由 jniLibs 打包、系统解压到 nativeLibraryDir，
+	// 文件名 libbvc2ffmpeg.so（PIE 可执行文件，改名只为进 nativeLibraryDir）。
+	if dir := nativeLibraryDir(); dir != "" {
+		for _, name := range []string{"libbvc2ffmpeg.so", "bvc2-ffmpeg"} {
+			p := filepath.Join(dir, name)
+			if isExecutableFile(p) {
+				return p, nil
+			}
+		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
@@ -388,6 +417,6 @@ func bytevc2Status() (any, error) {
 	if err != nil {
 		return map[string]any{"available": false, "reason": err.Error()}, nil
 	}
-	dir, _ := bytevc2CacheDir()
+	dir, _ := bytevc2CacheDir("")
 	return map[string]any{"available": true, "ffmpeg": ffmpeg, "cacheDir": dir}, nil
 }

@@ -5,9 +5,13 @@
 // 转成 H.264/AAC mp4，落到本地缓存供播放器直接播放。
 //
 // 设计要点：
-//   - 复用 castrelay 的 findFFmpeg / relayInputArgs / x264VideoParams；
+//   - **先用 Go 下载整集到临时文件**，再让 ffmpeg 用 file 协议转码。
+//     自建的 bvc2 ffmpeg 是精简构建（--disable-network，只有 file/pipe），
+//     不能直接拉 https 直链，也不能用 -reconnect 等 HTTP 选项；Go 侧
+//     net/http 天然支持 TLS/UA/Referer，也复用 App 的网络栈。
+//   - 复用 castrelay 的 findFFmpeg / x264VideoParams；
 //   - 缓存键 = SHA256(episodeID + url + decKey + 工具版本)，命中直接返回；
-//   - 5 分钟超时、大小上限（128MB~1GB 随时长）、显式取消；
+//   - 10 分钟总超时、大小上限（128MB~1GB 随时长）、显式取消；
 //   - 失败一律返回 sentinel（TRANSCODE_*），不静默、不落 UNKNOWN。
 package core
 
@@ -18,6 +22,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +41,11 @@ var (
 	ErrBytevc2Failed      = errors.New("bytevc2: transcode failed")
 )
 
-const bytevc2ToolVersion = "bvc2-librempeg-1"
+const (
+	bytevc2ToolVersion = "bvc2-librempeg-2" // 2：改为 Go 下载 + file 协议输入
+	// 源片下载上限（非转码产物上限）：1080p/75s 实测约 10MB，给足长剧余量。
+	bytevc2SourceLimit = int64(2048) * 1024 * 1024
+)
 
 // bytevc2Options 是 transcodeBytevc2 的输入。
 type bytevc2Options struct {
@@ -98,7 +109,7 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 	if err := json.Unmarshal([]byte(raw), &o); err != nil {
 		return nil, fmt.Errorf("%w: bad options: %v", ErrBytevc2Failed, err)
 	}
-	ffmpeg, err := findFFmpeg()
+	ffmpeg, err := findBytevc2FFmpeg()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBytevc2Unavailable, err)
 	}
@@ -117,7 +128,8 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 		return bytevc2Result{FileURL: localURL, Cached: true}, nil
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	// 下载 + 转码共用一个总超时：下载通常几秒~几十秒，转码 15~60s。
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	bytevc2Mu.Lock()
 	bytevc2Tasks[key] = cancel
 	bytevc2Mu.Unlock()
@@ -128,9 +140,22 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 		bytevc2Mu.Unlock()
 	}()
 
+	// 关键：自建 bvc2 ffmpeg 没有网络栈，必须由 Go 先下载源片。
+	src, dlErr := downloadBytevc2Source(tctx, o)
+	if dlErr != nil {
+		if errors.Is(tctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ErrBytevc2Cancelled
+		}
+		if errors.Is(tctx.Err(), context.DeadlineExceeded) {
+			return nil, ErrBytevc2Timeout
+		}
+		return nil, fmt.Errorf("%w: download: %v", ErrBytevc2Failed, dlErr)
+	}
+	defer os.Remove(src)
+
 	tmp := out + ".part"
 	_ = os.Remove(tmp)
-	args := buildBytevc2Args(ffmpeg, o, tmp)
+	args := buildBytevc2Args(ffmpeg, o, src, tmp)
 	cmd := exec.CommandContext(tctx, args[0], args[1:]...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -140,12 +165,24 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 		return nil, fmt.Errorf("%w: %v", ErrBytevc2Unavailable, err)
 	}
 
-	// 并发读 stderr 防止管道写满阻塞子进程；只保留尾部用于诊断。
+	// 并发读 stderr 防止管道写满阻塞子进程；保留尾部用于诊断。
+	// 必须读完整（ffmpeg 的首行往往只是 "[AVFormatContext @ ...]"，真正原因在后文）。
 	stderrCh := make(chan string, 1)
 	go func() {
+		var sb strings.Builder
 		buf := make([]byte, 8192)
-		n, _ := stderr.Read(buf)
-		stderrCh <- string(buf[:n])
+		for {
+			n, rerr := stderr.Read(buf)
+			if n > 0 {
+				if sb.Len() < 64*1024 {
+					sb.Write(buf[:n])
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		stderrCh <- sb.String()
 	}()
 
 	done := make(chan error, 1)
@@ -196,34 +233,107 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 	return bytevc2Result{FileURL: localURL, Cached: false}, nil
 }
 
-func buildBytevc2Args(ffmpeg string, o bytevc2Options, out string) []string {
-	input := o.URL
-	if input == "" {
-		input = o.BackupURL
-	}
+// buildBytevc2Args 构造转码命令。input 必须是本地文件路径：
+// 自建 bvc2 ffmpeg 只启用了 file/pipe 协议，不能直接吃 http(s) 直链，
+// 也不能带 -reconnect/-rw_timeout 等 HTTP 输入选项（会 Unrecognized option）。
+func buildBytevc2Args(ffmpeg string, o bytevc2Options, input, out string) []string {
 	args := []string{ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"}
-	// 签名直链可能校验 UA/Referer（与 castrelay 同款 headers 注入）。
-	var headers string
-	if o.UserAgent != "" {
-		headers += "User-Agent: " + o.UserAgent + "\r\n"
-	}
-	if o.Referer != "" {
-		headers += "Referer: " + o.Referer + "\r\n"
-	}
-	if headers != "" {
-		args = append(args, "-headers", headers)
-	}
 	if o.DecKey != "" {
 		args = append(args, "-decryption_key", o.DecKey)
 	}
-	args = append(args, relayInputArgs(input)...)
 	args = append(args,
 		"-i", input,
 		"-map", "0:v:0", "-map", "0:a:0?",
 		"-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
 		"-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+		// 输出文件名带 .part 后缀，ffmpeg 无法从扩展名推断容器，必须显式指定。
+		"-f", "mp4",
 		"-y", out)
 	return args
+}
+
+// downloadBytevc2Source 用 Go 的 HTTP 栈把整集下载到临时文件，返回路径。
+// 主地址失败自动试备用地址；带 UA/Referer（红果 CDN 偶尔校验）。
+// 大小上限 2GB（防异常地址写爆磁盘），超限即中止。
+func downloadBytevc2Source(ctx context.Context, o bytevc2Options) (string, error) {
+	urls := make([]string, 0, 2)
+	if o.URL != "" {
+		urls = append(urls, o.URL)
+	}
+	if o.BackupURL != "" && o.BackupURL != o.URL {
+		urls = append(urls, o.BackupURL)
+	}
+	if len(urls) == 0 {
+		return "", errors.New("no source url")
+	}
+	var lastErr error
+	for _, raw := range urls {
+		path, err := downloadOneBytevc2Source(ctx, raw, o)
+		if err == nil {
+			return path, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no source url")
+	}
+	return "", lastErr
+}
+
+func downloadOneBytevc2Source(ctx context.Context, raw string, o bytevc2Options) (string, error) {
+	if _, err := url.ParseRequestURI(raw); err != nil {
+		return "", fmt.Errorf("invalid url: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return "", err
+	}
+	ua := o.UserAgent
+	if ua == "" {
+		// 红果 CDN 一般不看 UA，但空 UA 在少数边缘节点会被拒；给个常见 UA 兜底。
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+			"(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	}
+	req.Header.Set("User-Agent", ua)
+	if o.Referer != "" {
+		req.Header.Set("Referer", o.Referer)
+	}
+	client := &http.Client{} // 超时由 ctx 控制；不复用全局 client 的代理设置
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return "", fmt.Errorf("http %d", resp.StatusCode)
+	}
+	f, err := os.CreateTemp("", "aquan-bvc2-src-*.mp4")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	written, copyErr := io.Copy(f, io.LimitReader(resp.Body, bytevc2SourceLimit+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(name)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(name)
+		return "", closeErr
+	}
+	if written == 0 {
+		_ = os.Remove(name)
+		return "", errors.New("empty response")
+	}
+	if written > bytevc2SourceLimit {
+		_ = os.Remove(name)
+		return "", fmt.Errorf("source exceeds %d bytes", bytevc2SourceLimit)
+	}
+	return name, nil
 }
 
 func bytevc2CacheDir() (string, error) {
@@ -238,9 +348,43 @@ func bytevc2CacheDir() (string, error) {
 	return dir, nil
 }
 
+// findBytevc2FFmpeg 只认**带 bvc2 解码器**的转码专用二进制，与投屏中继用的
+// findFFmpeg 严格分开：
+//   - 中继需要 http 输入 + HLS 输出，而 bvc2 精简构建没有网络栈与 HLS muxer；
+//   - 反过来普通 ffmpeg 不认识 bvc2，会报 "no decoder found for: none"。
+//
+// 查找顺序：AQUAN_BVC2_FFMPEG → exe 同目录 bvc2-ffmpeg.exe（Release 分发名）
+// → AQUAN_FFMPEG（测试可指向 bvc2 版）→ exe 同目录 ffmpeg.exe（兼容旧布局）
+// → PATH。
+func findBytevc2FFmpeg() (string, error) {
+	if p := os.Getenv("AQUAN_BVC2_FFMPEG"); isExecutableFile(p) {
+		return p, nil
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for _, name := range []string{"bvc2-ffmpeg.exe", "bvc2-ffmpeg"} {
+			if p := filepath.Join(dir, name); isExecutableFile(p) {
+				return p, nil
+			}
+		}
+	}
+	if p := os.Getenv("AQUAN_FFMPEG"); isExecutableFile(p) {
+		return p, nil
+	}
+	if exe, err := os.Executable(); err == nil {
+		for _, name := range []string{"ffmpeg.exe", "ffmpeg"} {
+			p := filepath.Join(filepath.Dir(exe), name)
+			if isExecutableFile(p) {
+				return p, nil
+			}
+		}
+	}
+	return exec.LookPath("ffmpeg")
+}
+
 // 供诊断：返回当前 ffmpeg 路径与缓存目录（不启动转码）。
 func bytevc2Status() (any, error) {
-	ffmpeg, err := findFFmpeg()
+	ffmpeg, err := findBytevc2FFmpeg()
 	if err != nil {
 		return map[string]any{"available": false, "reason": err.Error()}, nil
 	}

@@ -2376,6 +2376,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       (s) => s.url.isNotEmpty,
       orElse: () => streams.first,
     );
+    if (mounted) {
+      ErrorLog.instance.record('播放',
+          '该集是字节自研编码（bytevc2），首次播放需本机转码，约 30~60 秒，请稍候…');
+    }
     try {
       final r = await api.transcodeBytevc2(
         url: source.url,

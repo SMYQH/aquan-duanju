@@ -8,6 +8,7 @@ package hongguov5
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
@@ -522,6 +523,11 @@ func sendRequest(request v5Request) ([]byte, error) {
 		case "authorization", "x-tt-token", "x-tt-passport-csrf-token":
 			return nil, fmt.Errorf("%w: account-auth-on-sdk-route", errSession)
 		}
+	}
+	// 签名服务热备：配置后对带 X-Medusa 的播放请求重签；未配置时 resignViaService
+	// 直接返回 nil，请求链逐字节不变。
+	if err := resignViaService(context.Background(), request.URL, request.Body, request.Headers); err != nil {
+		return nil, fmt.Errorf("hongguov5: %w", err)
 	}
 	req, err := http.NewRequest("POST", request.URL, bytes.NewReader(request.Body))
 	if err != nil {

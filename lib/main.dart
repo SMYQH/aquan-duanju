@@ -17,6 +17,7 @@ import 'cli/player_bus.dart';
 import 'cli/search_cli.dart';
 import 'core/app_route_observer.dart';
 import 'core/aqua_api.dart';
+import 'core/runtime_config.dart';
 import 'core/boss_key.dart';
 import 'core/last_route.dart';
 import 'core/reader/reader_font_registrar.dart';
@@ -531,6 +532,10 @@ class _AquaAppState extends State<AquaApp> {
       final dir = await getApplicationSupportDirectory();
       final client = await AquaClient.create(
         '${dir.path}${Platform.pathSeparator}aquan_device.json',
+        configJson: jsonEncode({
+          'signerUrl': widget.settings.signerUrl,
+          'signerToken': widget.settings.signerToken,
+        }),
       );
       final history = HistoryStore()
         ..limit = widget.settings.historyLimit;
@@ -603,6 +608,14 @@ class _AquaAppState extends State<AquaApp> {
       );
       if (!mounted) return;
       final api = AquaApi(client);
+      // 红果取址通道远程配置：非阻塞加载失败也沿用缓存/默认，不影响启动。
+      // 后台拉取完成后下发到 Go 核心（进程级，立即生效）。
+      unawaited(RuntimeConfig.load().then((_) {
+        if (RuntimeConfig.channel.isNotEmpty) {
+          return api.configurePlaybackChannel(RuntimeConfig.channel);
+        }
+        return Future.value();
+      }).catchError((_) {}));
       // 恢复投屏等无播放页场景的兜底转码执行体（加密分集恢复不再回退直投）。
       CastService.instance.controller.defaultTranscodeResolver =
           defaultRelayResolver(api,

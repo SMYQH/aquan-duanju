@@ -45,6 +45,16 @@ def main() -> None:
     shutil.copy2(dll, target)
     print(f"copied {dll} -> {target}")
 
+    # bytevc2 本地转码器：带 bvc2 解码器的 ffmpeg（scripts/build_bvc2_ffmpeg.py
+    # 构建，版本/SHA 见任务 bvc2-ffmpeg-build.md）。缺失时转码功能不可用，
+    # 但不阻塞构建——播放器会给出明确失败文案（BYTEVC2_UNAVAILABLE）。
+    bvc2_ffmpeg = REPO / "build" / "bvc2-ffmpeg" / "x64" / "ffmpeg.exe"
+    if bvc2_ffmpeg.exists():
+        shutil.copy2(bvc2_ffmpeg, RELEASE / "ffmpeg.exe")
+        print(f"copied {bvc2_ffmpeg} -> {RELEASE / 'ffmpeg.exe'}")
+    else:
+        print(f"warning: bvc2 ffmpeg not found at {bvc2_ffmpeg}; bytevc2 transcode disabled")
+
     # AI / 脚本入口：aquan-cli.exe 与主程序同目录，搜剧时不用启动窗口。
     cli = REPO / "build" / "aquan-cli.exe"
     if cli.exists():

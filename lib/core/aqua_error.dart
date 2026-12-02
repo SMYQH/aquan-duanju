@@ -28,6 +28,12 @@ class AquaCode {
   static const endOfList = 'END_OF_LIST';
   static const albumUnavailable = 'ALBUM_UNAVAILABLE';
 
+  // bytevc2 本地转码（bytec2.go）。
+  static const bytevc2Unavailable = 'BYTEVC2_UNAVAILABLE';
+  static const bytevc2Timeout = 'BYTEVC2_TIMEOUT';
+  static const bytevc2TooLarge = 'BYTEVC2_TOO_LARGE';
+  static const bytevc2Failed = 'BYTEVC2_FAILED';
+
   // 投屏中继（castrelay.go，本任务新增）。
   static const castRelayUnavailable = 'CAST_RELAY_UNAVAILABLE';
   static const castRelayInvalid = 'CAST_RELAY_INVALID';
@@ -119,6 +125,14 @@ class AquaException implements Exception {
       case AquaCode.paramInvalid:
       case AquaCode.invalidOptions:
         return '请求参数无效，请更新到新版本';
+      case AquaCode.bytevc2Unavailable:
+        return '当前视频需要转码才能播放，但本机缺少转码器，请更新到新版本';
+      case AquaCode.bytevc2Timeout:
+        return '视频转码超时，请重试或切换网络';
+      case AquaCode.bytevc2TooLarge:
+        return '视频转码结果过大，已停止以保护设备存储';
+      case AquaCode.bytevc2Failed:
+        return '视频转码失败，请重试';
       case AquaCode.signerUnavailable:
         return '签名组件不可用，请更新到新版本';
       default:

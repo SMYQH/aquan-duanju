@@ -95,11 +95,16 @@ func NewClient(opts Options) (*Client, error) {
 	if err := opts.Device.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidOptions, err)
 	}
+	// 本地补丁 P13：包住 Transport，在播放请求发出前按需重签。
+	// 配置从进程级 ConfigureRemoteSigner 读取，故运行时热切换无需重建客户端。
+	// endpoint 为空时 wrapper 直接透传，请求链与未打补丁时逐字节一致。
+	transport := newRemoteSigner(opts.Transport)
+	ConfigureRemoteSigner(opts.SignerURL, opts.SignerToken)
 	return &Client{
 		device:         opts.Device.OrDefault(),
 		retryAttempts:  attempts,
 		deviceResets:   resets,
-		transport:      opts.Transport, profileStore: opts.ProfileStore,
+		transport:      transport, profileStore: opts.ProfileStore,
 		signer: opts.Signer, authProvider: opts.AuthProvider,
 		logger: opts.Logger, clock: opts.Clock,
 		apiOrigin: api, registerOrigin: reg, distOrigin: dist,

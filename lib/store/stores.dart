@@ -337,6 +337,31 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 远程签名服务地址（openhongguo-signer）。空 = 只用内置签名（默认）。
+  /// 内置签名被风控收紧导致取址失败时，可填自建 signer 服务做热备。
+  String get signerUrl => _prefs.getString('hongguo.signerUrl') ?? '';
+  set signerUrl(String v) {
+    final trimmed = v.trim();
+    if (trimmed.isEmpty) {
+      _prefs.remove('hongguo.signerUrl');
+    } else {
+      _prefs.setString('hongguo.signerUrl', trimmed);
+    }
+    notifyListeners();
+  }
+
+  /// 签名服务 token（服务设置 SIGNER_TOKEN 时才需要）。
+  String get signerToken => _prefs.getString('hongguo.signerToken') ?? '';
+  set signerToken(String v) {
+    final trimmed = v.trim();
+    if (trimmed.isEmpty) {
+      _prefs.remove('hongguo.signerToken');
+    } else {
+      _prefs.setString('hongguo.signerToken', trimmed);
+    }
+    notifyListeners();
+  }
+
   /// 更新清单地址（英文逗号分隔，依次尝试）。空 = 用内置默认地址。
   String get updateUrls => _prefs.getString('update.urls') ?? '';
   set updateUrls(String v) {

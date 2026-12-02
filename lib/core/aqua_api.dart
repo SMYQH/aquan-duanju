@@ -174,6 +174,62 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
     return _map(r);
   }
 
+  /// 运行时配置远程签名服务热备（v5 取址失败时改由 signer 重签）。
+  /// [url] 为空即关闭；设置后两层通道（SDK + 原生）立即生效，无需重启。
+  Future<Map<String, dynamic>> configureSigner({
+    required String url,
+    String token = '',
+  }) async {
+    final r = await _client.call('configureSigner', [
+      {'url': url, 'token': token},
+    ]);
+    return _map(r);
+  }
+
+  /// 运行时设置红果取址通道（来自远程 runtime.json）。
+  /// [channel] 取 "" / v5 / webplay / appchain。
+  Future<Map<String, dynamic>> configurePlaybackChannel(String channel) async {
+    final r = await _client.call('configurePlaybackChannel', [
+      {'channel': channel},
+    ]);
+    return _map(r);
+  }
+
+  /// bytevc2 本地转码：返回 {fileUrl, cached}。
+  /// [decKey] 为 16 字节十六进制；失败抛 AquaException（BYTEVC2_* 可分类）。
+  Future<Map<String, dynamic>> transcodeBytevc2({
+    required String url,
+    String backupUrl = '',
+    required String decKey,
+    String userAgent = '',
+    String referer = '',
+    required String episodeId,
+    int durationSec = 0,
+  }) async {
+    final r = await _client.call('transcodeBytevc2', [
+      jsonEncode({
+        'url': url,
+        'backupUrl': backupUrl,
+        'decKey': decKey,
+        'userAgent': userAgent,
+        'referer': referer,
+        'episodeId': episodeId,
+        'durationSec': durationSec,
+      }),
+    ]);
+    return _map(r);
+  }
+
+  /// 取消一次 bytevc2 转码（cacheKey 由 transcodeBytevc2 内部使用，
+  /// 换集时可传 episodeId 派生；目前以空操作兜底）。
+  Future<void> cancelBytevc2(String cacheKey) async {
+    await _client.call('cancelBytevc2', [cacheKey]);
+  }
+
+  /// 转码器可用性诊断（用于设置页/日志）。
+  Future<Map<String, dynamic>> bytevc2Status() async =>
+      _map(await _client.call('bytevc2Status'));
+
   Future<List<String>> searchCues() async =>
       _list(await _client.call('searchCues')).cast<String>();
 

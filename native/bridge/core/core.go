@@ -25,11 +25,37 @@ import (
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 	"github.com/wjsqqj/aquan-core/appchain"
+	"github.com/wjsqqj/aquan-core/hongguov5"
 	"github.com/wjsqqj/aquan-core/webplay"
 )
 
 // Version 是核心版本，构建时用 -ldflags "-X github.com/wjsqqj/aquan-core/core.Version=x.y.z" 注入。
 var Version = "0.0.0-dev"
+
+// playbackChannel 是远程配置下发的取址通道（进程级，支持运行时切换）。
+// 取值：""（默认，全链 v5 → webplay → appchain）、"v5"、"webplay"、"appchain"。
+// 只决定向哪个接口要地址，不改变签名方式。
+var (
+	playbackChannelMu sync.RWMutex
+	playbackChannel   string
+)
+
+func setPlaybackChannel(v string) {
+	playbackChannelMu.Lock()
+	defer playbackChannelMu.Unlock()
+	switch v {
+	case "v5", "webplay", "appchain":
+		playbackChannel = v
+	default:
+		playbackChannel = ""
+	}
+}
+
+func currentPlaybackChannel() string {
+	playbackChannelMu.RLock()
+	defer playbackChannelMu.RUnlock()
+	return playbackChannel
+}
 
 // envelope 是响应信封的视图：New 和 Call 的返回值都是它的 JSON。
 type envelope struct {
@@ -196,6 +222,9 @@ type config struct {
 	DistributionOrigin string       `json:"distributionOrigin"`
 	RetryAttempts      int          `json:"retryAttempts"`
 	Device             model.Device `json:"device"`
+	// 远程签名服务热备（本地补丁 P13）：为空时不挂载，请求链与今天一致。
+	SignerURL   string `json:"signerUrl"`
+	SignerToken string `json:"signerToken"`
 }
 
 func parseConfig(raw string) (config, error) {
@@ -220,6 +249,11 @@ func (cfg config) apply(opts *sdk.Options) {
 	// 3~4 台匿名设备，而服务端对每台匿名设备有播放次数限制。
 	// 因此显式关闭上游自动换设备，换设备策略只保留 callWithDeviceHeal 一处。
 	opts.DeviceResets = sdk.Int(0)
+	// 签名服务热备：SDK 通道（v5-pure/single）通过 Options 挂载；
+	// 原生通道（v5-native）通过 hongguov5 的全局配置挂载。未配置时都为空操作。
+	opts.SignerURL = cfg.SignerURL
+	opts.SignerToken = cfg.SignerToken
+	hongguov5.ConfigureRemoteSigner(cfg.SignerURL, cfg.SignerToken)
 }
 
 // method 是一个可按名字调用的 SDK 方法：args 是参数数组的各项。
@@ -361,6 +395,44 @@ var methods = map[string]method{
 		}
 		return castRelayStart(opts)
 	}),
+	// configureSigner 运行时热切换签名服务，无需重建客户端。
+	// 参数 JSON：[{"url":"http://127.0.0.1:19830","token":""}]；url 为空即关闭热备。
+	"configureSigner": func(ctx context.Context, c *sdk.Client, a []json.RawMessage) (any, error) {
+		var opts struct {
+			URL   string `json:"url"`
+			Token string `json:"token"`
+		}
+		if err := arg(a, 0, &opts); err != nil {
+			return nil, err
+		}
+		// 两层同时生效：SDK 通道（v5-pure/single）+ 原生通道（v5-native）。
+		sdk.ConfigureRemoteSigner(opts.URL, opts.Token)
+		hongguov5.ConfigureRemoteSigner(opts.URL, opts.Token)
+		return map[string]any{"applied": true}, nil
+	},
+	// configurePlaybackChannel 运行时切换取址通道（来自远程 runtime 配置）。
+	// 参数 JSON：[{"channel":""}]；"" = 全链，v5/webplay/appchain = 只走该通道。
+	"configurePlaybackChannel": func(ctx context.Context, c *sdk.Client, a []json.RawMessage) (any, error) {
+		var opts struct {
+			Channel string `json:"channel"`
+		}
+		if err := arg(a, 0, &opts); err != nil {
+			return nil, err
+		}
+		setPlaybackChannel(opts.Channel)
+		return map[string]any{"channel": currentPlaybackChannel()}, nil
+	},
+	// bytevc2 本地转码（D）：args = [optsJSON]。返回 {fileUrl, cached}。
+	"transcodeBytevc2": oneString(func(ctx context.Context, c *sdk.Client, optsJSON string) (any, error) {
+		return transcodeBytevc2(ctx, optsJSON)
+	}),
+	"cancelBytevc2": oneString(func(ctx context.Context, c *sdk.Client, cacheKey string) (any, error) {
+		cancelBytevc2(cacheKey)
+		return map[string]any{"cancelled": true}, nil
+	}),
+	"bytevc2Status": func(ctx context.Context, c *sdk.Client, _ []json.RawMessage) (any, error) {
+		return bytevc2Status()
+	},
 	"castRelayStop": oneString(func(ctx context.Context, c *sdk.Client, sessionID string) (any, error) {
 		return nil, castRelayStop(sessionID)
 	}),
@@ -431,17 +503,48 @@ var methods = map[string]method{
 		if err := args3(a, &seriesID, &episodeID, &definition); err != nil {
 			return nil, err
 		}
+		// 远程通道配置：只决定启停哪些 leg，不改变签名/解析。
+		// ""（默认）时三个 leg 全部启用，逐项等于既有行为。
+		ch := currentPlaybackChannel()
+		tryV5 := ch == "" || ch == "v5"
+		tryWeb := ch == "" || ch == "webplay"
+		tryApp := ch == "" || ch == "appchain"
+
 		// verr 提到外层作用域：webplay / appchain 回退成功时把被丢弃的 v5
 		// 失败摘要标注进 DowngradeError（诊断「为什么只有 720p」，11-22 事故）。
-		vpb, vkey, vsrc, verr := resolveViaV5(ctx, c, episodeID)
-		if verr == nil {
-			// Channel 细分为 v5-native / v5-pure / v5-sidecar：成功路径也要
-			// 能看出这一集是谁取的，否则无法判断纯 Go 兜底是否真的生效。
-			result := playbackResult{Playback: vpb, Channel: "v5-" + vsrc}
-			if vkey.Hex != "" {
-				result.ContentKey = &vkey
+		var vpb *model.Playback
+		var vkey model.ContentKey
+		var vsrc string
+		var verr error
+		if tryV5 {
+			vpb, vkey, vsrc, verr = resolveViaV5(ctx, c, episodeID)
+			if verr == nil {
+				// Channel 细分为 v5-native / v5-pure / v5-sidecar：成功路径也要
+				// 能看出这一集是谁取的，否则无法判断纯 Go 兜底是否真的生效。
+				result := playbackResult{Playback: vpb, Channel: "v5-" + vsrc}
+				if vkey.Hex != "" {
+					result.ContentKey = &vkey
+				}
+				return result, nil
 			}
-			return result, nil
+		} else {
+			verr = fmt.Errorf("channel %q disabled", ch)
+		}
+		if !tryWeb && !tryApp {
+			return nil, withDiagnostic(verr, "playback channel "+ch+" only")
+		}
+		if !tryWeb {
+			// 只允许 appchain：直接走第三兜底。
+			apb, akey, aerr := appchain.Resolve(ctx, nil, profilePathOf(c), episodeID)
+			if aerr == nil {
+				result := playbackResult{Playback: apb, Channel: "appchain"}
+				result.DowngradeError = v5DowngradeNote(verr)
+				if akey.Hex != "" {
+					result.ContentKey = &akey
+				}
+				return result, nil
+			}
+			return nil, withDiagnostic(aerr, chainFailureDiagnostic(verr, aerr))
 		}
 		pb, key, err := webplay.Resolve(ctx, nil, seriesID, episodeID, definition)
 		// 偶发空 body（限流/抖动）短暂重试一次；403 游客墙立即返回，不重试。
@@ -452,7 +555,7 @@ var methods = map[string]method{
 			}
 			pb, key, err = webplay.Resolve(ctx, nil, seriesID, episodeID, definition)
 		}
-		if err != nil && pb == nil {
+		if err != nil && pb == nil && tryApp {
 			// 旧 App 匿名链路第三兜底：失败同样丢弃、返回 web 通道原错误。
 			apb, akey, aerr := appchain.Resolve(ctx, nil, profilePathOf(c), episodeID)
 			if aerr == nil {
@@ -642,6 +745,12 @@ var errorCodes = []struct {
 	{sdk.ErrInvalidOptions, "INVALID_OPTIONS"},
 	{sdk.ErrProfileNotFound, "PROFILE_NOT_FOUND"},
 	{sdk.ErrSignerUnavailable, "SIGNER_UNAVAILABLE"},
+	// bytevc2 本地转码（D）：失败必须可分类，不能落 UNKNOWN。
+	{ErrBytevc2Unavailable, "BYTEVC2_UNAVAILABLE"},
+	{ErrBytevc2Timeout, "BYTEVC2_TIMEOUT"},
+	{ErrBytevc2TooLarge, "BYTEVC2_TOO_LARGE"},
+	{ErrBytevc2Cancelled, "CANCELLED"},
+	{ErrBytevc2Failed, "BYTEVC2_FAILED"},
 	{sdk.ErrAuthenticationRequired, "AUTHENTICATION_REQUIRED"},
 	{sdk.ErrNotProtected, "NOT_PROTECTED"},
 	{sdk.ErrDRMProtected, "DRM_PROTECTED"},

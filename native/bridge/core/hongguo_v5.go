@@ -472,6 +472,26 @@ func resolveViaV5Uncached(ctx context.Context, c *sdk.Client, profilePath, episo
 //
 // reading.snssdk.com 首选，api5-normal-sinfonlineb 备用：同一形态换域在实测中
 // 都能出流，多一个域只是服务端单域抖动时的廉价保险。
+// negotiateCodecV5 在首推模型全 bytevc2 时按 codec_type=1→3 重取，
+// 返回第一个含可播档（非全 bytevc2）的模型；全部失败返回 nil（沿用原模型）。
+// codec_type 作为 query Extra 追加，签名覆盖全部 query（vendor v5ShapePairs），
+// 因此不需要改签名器。参考 hongguoTV-fyworld 的 PlaybackNegotiation.negotiate。
+func negotiateCodecV5(ctx context.Context, c *sdk.Client, episodeID string, base sdk.V5Shape) *model.Playback {
+	for _, codecType := range []string{"1", "3"} {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		shape := base
+		shape.Name = base.Name + "-codec" + codecType
+		shape.Extra = append(append([][2]string{}, base.Extra...), [2]string{"codec_type", codecType})
+		_, pb, err := c.ResolvePlaybackV5Shape(ctx, episodeID, shape)
+		if err == nil && pb != nil && !allStreamsBytevc2(pb) {
+			return pb
+		}
+	}
+	return nil
+}
+
 func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (*model.Playback, model.ContentKey, error) {
 	if c == nil {
 		return nil, model.ContentKey{}, errors.New("single: client-missing")
@@ -488,6 +508,14 @@ func resolvePureSingleV5(ctx context.Context, c *sdk.Client, episodeID string) (
 		}
 		_, pb, err := c.ResolvePlaybackV5Shape(ctx, episodeID, shape)
 		if pb != nil {
+			// 编码协商：首推全 bytevc2（开源内核解不了）时，按 codec_type=1→3
+			// 重取，命中可播档即停（参考 hongguoTV-fyworld PlaybackNegotiation）。
+			// 协商失败保留原 bytevc2 模型，行为不劣化。
+			if allStreamsBytevc2(pb) {
+				if negotiated := negotiateCodecV5(ctx, c, episodeID, shape); negotiated != nil {
+					pb = negotiated
+				}
+			}
 			key, kerr := sdk.ContentKey(pb)
 			if errors.Is(kerr, sdk.ErrNotProtected) {
 				return pb, model.ContentKey{}, nil

@@ -43,6 +43,19 @@ def main() -> None:
         shutil.copy2(cli, macos_dir / "aquan-cli")
         (macos_dir / "aquan-cli").chmod(0o755)
 
+    # bytevc2 转码专用 ffmpeg（精简版，只有 file/pipe，无网络栈）：
+    # 找不到就跳过——播放器会给出 BYTEVC2_UNAVAILABLE 明确文案。
+    # 必须在下面 codesign 之前拷入：新二进制需要一起做 ad-hoc 签名。
+    for cand in (REPO / "packaging" / "macos" / "ffmpeg" / "bvc2-ffmpeg-arm64",
+                 REPO / "build" / "bvc2-ffmpeg" / "arm64" / "ffmpeg"):
+        if cand.exists():
+            shutil.copy2(cand, macos_dir / "bvc2-ffmpeg")
+            (macos_dir / "bvc2-ffmpeg").chmod(0o755)
+            print(f"copied {cand} -> {macos_dir / 'bvc2-ffmpeg'}")
+            break
+    else:
+        print("note: bvc2 ffmpeg not built for macos; bytevc2 transcode disabled")
+
     # 复制原生库后重新做 ad-hoc 签名，否则 Gatekeeper 直接拒绝启动。
     sh(["codesign", "--force", "--deep", "--sign", "-", str(APP)])
 

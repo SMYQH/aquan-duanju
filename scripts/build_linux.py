@@ -119,6 +119,19 @@ def main() -> None:
         shutil.copy2(cli, BUNDLE / "aquan-cli")
         (BUNDLE / "aquan-cli").chmod(0o755)
 
+    # bytevc2 转码专用 ffmpeg（精简版，只有 file/pipe，无网络栈）：
+    # 找不到就跳过——播放器会给出 BYTEVC2_UNAVAILABLE 明确文案，不影响其他功能。
+    # 命名与中继用的 ffmpeg 严格分开，避免顶掉中继（需要网络 + HLS）。
+    for cand in (REPO / "packaging" / "linux" / "ffmpeg" / "bvc2-ffmpeg-x64",
+                 REPO / "build" / "bvc2-ffmpeg" / "x64" / "ffmpeg"):
+        if cand.exists():
+            shutil.copy2(cand, BUNDLE / "bvc2-ffmpeg")
+            (BUNDLE / "bvc2-ffmpeg").chmod(0o755)
+            print(f"copied {cand} -> {BUNDLE / 'bvc2-ffmpeg'}")
+            break
+    else:
+        print("note: bvc2 ffmpeg not built for linux; bytevc2 transcode disabled")
+
     for name in ("aquan_duanju", str(Path("lib") / "libaquan_core.so"),
                  str(Path("data") / "flutter_assets")):
         path = BUNDLE / name

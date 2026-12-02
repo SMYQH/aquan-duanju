@@ -45,22 +45,29 @@ def main() -> None:
     shutil.copy2(dll, target)
     print(f"copied {dll} -> {target}")
 
-    # bytevc2 本地转码器：带 bvc2 解码器的 ffmpeg（scripts/build_bvc2_ffmpeg.sh
-    # 构建，版本/SHA 见任务 bvc2-ffmpeg-build.md）。
+    # bytevc2 本地转码器：带 bvc2 解码器的 ffmpeg。
     # **必须单独命名 bvc2-ffmpeg.exe**：它是精简构建（只有 file/pipe 协议、
     # 无网络栈、无 HLS muxer），绝不能顶掉投屏中继用的 ffmpeg.exe（中继要拉
     # http 直链并输出 HLS）。转码侧 findBytevc2FFmpeg 只认这个名字。
+    # 来源优先级：
+    #   1) packaging/windows/ffmpeg/ —— 纳入版本控制，CI 上必定存在；
+    #   2) build/bvc2-ffmpeg/x64/   —— 本机 scripts/build_bvc2_ffmpeg.sh 的产物。
     # 缺失时转码不可用，但不阻塞构建（播放器给 BYTEVC2_UNAVAILABLE 文案）。
-    bvc2_ffmpeg = REPO / "build" / "bvc2-ffmpeg" / "x64" / "ffmpeg.exe"
+    bvc2_sources = [
+        REPO / "packaging" / "windows" / "ffmpeg" / "bvc2-ffmpeg-x64.exe",
+        REPO / "build" / "bvc2-ffmpeg" / "x64" / "ffmpeg.exe",
+    ]
+    bvc2_ffmpeg = next((p for p in bvc2_sources if p.exists()), None)
     bvc2_target = RELEASE / "bvc2-ffmpeg.exe"
-    if bvc2_ffmpeg.exists():
+    if bvc2_ffmpeg is not None:
         shutil.copy2(bvc2_ffmpeg, bvc2_target)
         print(f"copied {bvc2_ffmpeg} -> {bvc2_target}")
     else:
-        print(f"warning: bvc2 ffmpeg not found at {bvc2_ffmpeg}; bytevc2 transcode disabled")
+        print("warning: bvc2 ffmpeg not found in "
+              f"{[str(p) for p in bvc2_sources]}; bytevc2 transcode disabled")
     # 旧构建曾把 bvc2 版错拷成 ffmpeg.exe；清掉以免中继误用无网络栈的二进制。
     stale_ffmpeg = RELEASE / "ffmpeg.exe"
-    if stale_ffmpeg.exists() and bvc2_ffmpeg.exists():
+    if stale_ffmpeg.exists() and bvc2_ffmpeg is not None:
         try:
             same = stale_ffmpeg.stat().st_size == bvc2_ffmpeg.stat().st_size
             if same:

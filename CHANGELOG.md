@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.12.35 (2026-12-03)
+
+### 修复
+
+- **Windows 发布包补齐 bytevc2 转码器**：bytevc2 转码专用 ffmpeg 改为随版本库分发（`packaging/windows/ffmpeg/`），tag 触发的 CI 构建不再缺失该文件，Windows 安装包与 zip 现在都带转码器。1.12.34 的 Windows 产物缺此文件，请升级到本版本。
+
 ## 1.12.34 (2026-12-02)
 
 ### 新增

@@ -1126,6 +1126,17 @@ class SettingsPanel extends StatelessWidget {
                   ? '默认（GitHub Releases 清单）'
                   : scope.settings.updateUrls, onTap: () => _editUpdateUrls(context, scope))
     ),
+          JellyPress(
+      strength: 0.03,
+      child: AppCard.row(
+        leading: const Icon(AppIcons.tune),
+        title: '红果签名服务（热备）',
+        subtitle: scope.settings.signerUrl.isEmpty
+            ? '未配置（仅用内置签名）'
+            : scope.settings.signerUrl,
+        onTap: () => _editSigner(context, scope),
+      )
+    ),
           ListenableBuilder(
             listenable: UpdateService.instance,
             builder: (context, _) {
@@ -1203,6 +1214,69 @@ class SettingsPanel extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// 远程签名服务热备：内置签名取址失败时改由 signer 重签。
+  /// 留空关闭热备；保存后立即下发给 Go 核心（两层通道即时生效）。
+  static Future<void> _editSigner(
+      BuildContext context, AppScope scope) async {
+    final urlCtrl = TextEditingController(text: scope.settings.signerUrl);
+    final tokenCtrl = TextEditingController(text: scope.settings.signerToken);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('红果签名服务（热备）'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: urlCtrl,
+              decoration: const InputDecoration(
+                hintText: 'http://127.0.0.1:19830',
+                helperText: '留空关闭热备，仅用内置签名',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: tokenCtrl,
+              decoration: const InputDecoration(
+                hintText: '可选：签名服务 token',
+                helperText: '仅服务设置 SIGNER_TOKEN 时需要',
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '内置签名被风控收紧导致取不到播放地址时，自建 signer 服务可作为热备。'
+              '仅播放请求经过它，其他请求不受影响。',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final url = urlCtrl.text.trim();
+    final token = tokenCtrl.text.trim();
+    urlCtrl.dispose();
+    tokenCtrl.dispose();
+    if (ok != true) return;
+    scope.settings.signerUrl = url;
+    scope.settings.signerToken = token;
+    try {
+      await scope.api.configureSigner(url: url, token: token);
+      if (context.mounted) showGlassToast(context, '签名服务配置已生效');
+    } catch (e) {
+      if (context.mounted) showGlassToast(context, '签名服务配置已保存（下发失败：$e）');
+    }
   }
 
   /// 更新清单地址：多个地址用英文逗号分隔，依次尝试；清空恢复内置默认。

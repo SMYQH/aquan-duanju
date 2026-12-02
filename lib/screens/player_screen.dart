@@ -24,6 +24,7 @@ import '../core/danmaku/danmaku_repository.dart';
 import '../core/auto_retry.dart';
 import '../core/cast/cast_diagnostics.dart';
 import '../core/cast/cast_feature_flags.dart';
+import '../core/cast/relay_dirs.dart';
 import '../core/error_log.dart';
 import '../core/aqua_error.dart';
 import '../core/last_route.dart';
@@ -1715,7 +1716,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               retryable: false);
         }
       }
-      final pb = resolved;
+      var pb = resolved;
       if (_disposed || epoch != _openEpoch) return;
       if (pb.playback.streams.isEmpty) {
         throw AquaException(
@@ -1723,6 +1724,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             message: '没有可用播放流',
             retryable: false);
       }
+      // bytevc2 本地转码（D）：全 bytevc2 + 密钥可用时转 H.264 mp4。
+      // 失败返回 null，保留原模型让 _openBlocker 给出明确失败文案。
+      final transcoded = await _tryTranscodeBytevc2(api, pb, ep);
+      if (_disposed || epoch != _openEpoch) return;
+      if (transcoded != null) pb = transcoded;
       final stream = _selectStream(pb.playback, quality);
       setState(() {
         _playback = pb;
@@ -2350,6 +2356,95 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 两类都是「同一集所有候选共用同一属性，换线必败」，裸开只会让 mpv 在
   /// ~2 秒后报 unknown 再走 6 轮白等。raw 带诊断字段供面板复制。
   /// 未命中拦截的剧集返回 null，行为不变。
+  /// bytevc2 本地转码（D）：当取回的流全部是字节自研编码且密钥可用时，
+  /// 请求 Go 核心用带 bvc2 解码器的 ffmpeg 转成 H.264/AAC mp4，
+  /// 用本地文件 URL 替换所有流的 url 后返回新的 PlaybackResult。
+  /// 失败返回 null——保留原模型，由 [_openBlocker] 给出明确失败文案。
+  Future<PlaybackResult?> _tryTranscodeBytevc2(
+    AquaApi api,
+    PlaybackResult result,
+    Episode episode,
+  ) async {
+    final streams = result.playback.streams;
+    if (streams.isEmpty || !streams.every((s) => isUnsupportedStreamCodec(s.codec))) {
+      return null;
+    }
+    // contentKeyError 优先：密钥都没解出来时转码无意义（契约保持不变）。
+    if (result.contentKeyError != null || result.contentKey == null || result.contentKey!.key.isEmpty) {
+      return null;
+    }
+    final source = streams.firstWhere(
+      (s) => s.url.isNotEmpty,
+      orElse: () => streams.first,
+    );
+    if (mounted) {
+      ErrorLog.instance.record('播放',
+          '该集是字节自研编码（bytevc2），首次播放需本机转码，约 30~60 秒，请稍候…');
+    }
+    try {
+      final r = await api.transcodeBytevc2(
+        url: source.url,
+        backupUrl: source.backupUrl,
+        decKey: result.contentKey!.key,
+        userAgent: '', // 直链通常不校验 UA；Go 下载侧有 UA 兜底
+        referer: '',
+        episodeId: episode.id,
+        durationSec: result.playback.durationSeconds,
+        // Android 没有 TMPDIR，必须给可写目录（与投屏中继同一口径）。
+        cacheDir: await RelayDirs.workDir() ?? '',
+      );
+      final fileUrl = r['fileUrl'] as String? ?? '';
+      if (fileUrl.isEmpty) return null;
+      if (mounted) {
+        ErrorLog.instance.record('播放', 'bytevc2 转码完成，改用本地 mp4（cached=${r['cached']}）');
+      }
+      // 本地 mp4 已是 H.264/AAC，清掉 protected/encryption/codec 让拦截与候选计划通过。
+      final newStreams = streams
+          .map((s) => VideoStream(
+                definition: s.definition,
+                quality: s.quality,
+                codec: 'h264',
+                width: s.width,
+                height: s.height,
+                bitrate: s.bitrate,
+                size: s.size,
+                url: fileUrl,
+                backupUrl: fileUrl,
+                hls: false,
+                dash: false,
+                protected: false,
+                encryption: '',
+              ))
+          .toList();
+      final newPb = Playback(
+        episodeId: result.playback.episodeId,
+        videoId: result.playback.videoId,
+        mediaType: result.playback.mediaType,
+        durationSeconds: result.playback.durationSeconds,
+        expiresAt: result.playback.expiresAt,
+        protected: false,
+        streams: newStreams,
+        audioUrl: result.playback.audioUrl,
+      );
+      return PlaybackResult(
+        playback: newPb,
+        contentKey: result.contentKey,
+        channel: '${result.channel}+bytevc2-transcode',
+        downgradeError: result.downgradeError,
+      );
+    } on AquaException catch (e) {
+      if (mounted) {
+        ErrorLog.instance.record('播放', 'bytevc2 转码失败，回退拦截: ${errorLogText(e)}');
+      }
+      return null;
+    } catch (e) {
+      if (mounted) {
+        ErrorLog.instance.record('播放', 'bytevc2 转码异常，回退拦截: $e');
+      }
+      return null;
+    }
+  }
+
   PlaybackFailure? _openBlocker(VideoStream stream) {
     final pb = _playback;
     if (pb != null &&

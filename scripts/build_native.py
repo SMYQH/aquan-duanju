@@ -62,22 +62,32 @@ def build_windows(version: str, out: Path | None = None) -> Path:
 
 
 def stage_android_ffmpeg(jni: Path) -> None:
-    """把仓库内的 libffmpeg-<abi>.so 落位成 jniLibs/<abi>/libffmpeg.so。
+    """把仓库内的 ffmpeg 二进制落位到 jniLibs。
+
+    两套严格分开，不能互相覆盖：
+    - libffmpeg-<abi>.so → libffmpeg.so：投屏中继用（含网络/HLS）。
+    - libbvc2ffmpeg-<abi>.so → libbvc2ffmpeg.so：bytevc2 转码专用
+      （精简构建，只有 file/pipe，无网络栈）。
 
     jniLibs 整体被 .gitignore 排除（Go 产物每次重建），所以内置的 ffmpeg 二进制
     放在 android/ffmpeg/ 里纳入版本控制，构建时再拷进 jniLibs——否则 CI 打出的
     APK 不含 ffmpeg，加密分集只能退化成镜像投屏。
     """
     src_dir = REPO / "android" / "ffmpeg"
+    stages = (
+        ("libffmpeg", "libffmpeg.so"),
+        ("libbvc2ffmpeg", "libbvc2ffmpeg.so"),
+    )
     for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
-        src = src_dir / f"libffmpeg-{abi}.so"
-        if not src.exists():
-            print(f"skip ffmpeg for {abi}: {src} 不存在")
-            continue
-        dst = jni / abi / "libffmpeg.so"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        print(f"staged {dst}")
+        for prefix, dst_name in stages:
+            src = src_dir / f"{prefix}-{abi}.so"
+            if not src.exists():
+                print(f"skip {prefix} for {abi}: {src} 不存在")
+                continue
+            dst = jni / abi / dst_name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            print(f"staged {dst}")
 
 
 def build_android(version: str, ndk: str) -> None:

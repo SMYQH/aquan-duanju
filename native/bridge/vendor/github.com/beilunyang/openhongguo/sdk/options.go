@@ -43,6 +43,11 @@ type Options struct {
 	// RetryAttempts 限定可重试失败（限流、传输、5xx）时单个请求最多执行几次。
 	// 0 或 1 表示不重试。
 	RetryAttempts int
+	// SignerURL 是 openhongguo-signer 签名服务的地址（本地补丁 P13）。
+	// 非空时，带 x-medusa 的请求在发出前交给签名服务重新签名；为空时不挂载，
+	// 请求链与未打补丁时逐字节一致。SignerToken 仅在服务设置 SIGNER_TOKEN 时需要。
+	SignerURL   string
+	SignerToken string
 	// DeviceResets 限定一次调用最多换几台新的匿名设备。服务端拒绝当前设备
 	// （ErrDeviceRejected），或播放接口返回空结果（ErrAnonymousLimited；
 	// 2026-10-29 起，服务端对每台匿名设备大约只给一次播放模型）时，

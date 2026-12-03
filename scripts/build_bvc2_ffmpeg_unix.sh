@@ -105,16 +105,29 @@ platform_args() {
 fetch_sources
 platform_args
 
+# 环境自检：缺工具时一次性看清（configure 内部报 command not found 很难排查）。
+echo "[env] cc=$(command -v cc || echo MISSING) gcc=$(command -v gcc || echo MISSING) make=$(command -v make || echo MISSING) python3=$(command -v python3 || echo MISSING) pkg-config=$(command -v pkg-config || echo MISSING) nasm=$(command -v nasm || echo -) yasm=$(command -v yasm || echo -)"
+case "$TARGET" in
+  linux-x64) echo "[env] host-gcc=$(command -v x86_64-linux-gnu-gcc || echo MISSING)" ;;
+  macos-arm64) echo "[env] xcrun=$(command -v xcrun || echo MISSING) clang=$(command -v clang || echo MISSING)" ;;
+esac
+
 # ---- x264（静态 .a） ----
 if [ ! -f "$PREFIX/lib/libx264.a" ]; then
   echo "[x264] configure + make"
   rm -rf "$BUILD/x264"; mkdir -p "$BUILD/x264"; cd "$BUILD/x264"
-  "../sources/x264-$X264_COMMIT/configure" --prefix=../prefix "${X264_ARGS[@]}" \
+  if ! "../sources/x264-$X264_COMMIT/configure" --prefix=../prefix "${X264_ARGS[@]}" \
     --enable-static --enable-pic --disable-cli --disable-opencl --disable-avs \
     --disable-swscale --disable-lavf --disable-ffms --disable-gpac --disable-lsmash \
-    --disable-bashcompletion > "$LOGS/x264-configure.log" 2>&1
-  make -j"$JOBS" > "$LOGS/x264-make.log" 2>&1
-  make install-lib-static > "$LOGS/x264-install.log" 2>&1
+    --disable-bashcompletion > "$LOGS/x264-configure.log" 2>&1; then
+    echo "x264 configure failed:" >&2; tail -30 "$LOGS/x264-configure.log" >&2; exit 1
+  fi
+  if ! make -j"$JOBS" > "$LOGS/x264-make.log" 2>&1; then
+    echo "x264 make failed:" >&2; tail -30 "$LOGS/x264-make.log" >&2; exit 1
+  fi
+  if ! make install-lib-static > "$LOGS/x264-install.log" 2>&1; then
+    echo "x264 install failed:" >&2; tail -30 "$LOGS/x264-install.log" >&2; exit 1
+  fi
   cd "$WORK"
 fi
 echo "[x264] OK"
@@ -136,8 +149,11 @@ unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH LDFLAGS CFLAGS CPPFLA
   --enable-agpl --enable-gpl --enable-version3 --enable-libx264 \
   --disable-asm \
   --pkg-config-flags=--static \
-  > "$LOGS/librempeg-configure.log" 2>&1
-make -j"$JOBS" ffmpeg > "$LOGS/librempeg-make.log" 2>&1
+  > "$LOGS/librempeg-configure.log" 2>&1 || {
+    echo "librempeg configure failed:" >&2; tail -30 "$LOGS/librempeg-configure.log" >&2; exit 1; }
+if ! make -j"$JOBS" ffmpeg > "$LOGS/librempeg-make.log" 2>&1; then
+  echo "librempeg make failed:" >&2; tail -30 "$LOGS/librempeg-make.log" >&2; exit 1
+fi
 cd "$WORK"
 
 TOOL="$BUILD/librempeg/ffmpeg"

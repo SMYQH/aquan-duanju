@@ -116,7 +116,7 @@ esac
 if [ ! -f "$PREFIX/lib/libx264.a" ]; then
   echo "[x264] configure + make"
   rm -rf "$BUILD/x264"; mkdir -p "$BUILD/x264"; cd "$BUILD/x264"
-  if ! "../sources/x264-$X264_COMMIT/configure" --prefix=../prefix "${X264_ARGS[@]}" \
+  if ! "../../src/x264-$X264_COMMIT/configure" --prefix=../prefix "${X264_ARGS[@]}" \
     --enable-static --enable-pic --disable-cli --disable-opencl --disable-avs \
     --disable-swscale --disable-lavf --disable-ffms --disable-gpac --disable-lsmash \
     --disable-bashcompletion > "$LOGS/x264-configure.log" 2>&1; then
@@ -138,7 +138,7 @@ rm -rf "$BUILD/librempeg"; mkdir -p "$BUILD/librempeg"; cd "$BUILD/librempeg"
 export PKG_CONFIG_PATH=
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH LDFLAGS CFLAGS CPPFLAGS || true
-"../sources/librempeg-$LIBREMPEG_COMMIT/configure" --prefix=../prefix "${MEDIA_ARGS[@]}" \
+"../../src/librempeg-$LIBREMPEG_COMMIT/configure" --prefix=../prefix "${MEDIA_ARGS[@]}" \
   --disable-everything --disable-autodetect --disable-shared --enable-static \
   --disable-doc --disable-debug --disable-ffplay --disable-ffprobe --disable-network \
   --enable-ffmpeg "${THREAD_ARGS[@]}" \

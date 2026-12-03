@@ -1,0 +1,42 @@
+name: bvc2-build-check
+
+# 轻量验证：只构建 bytevc2 转码专用 ffmpeg（Linux x64 / macOS arm64），不发布产物。
+# 用途：build_bvc2_ffmpeg_unix.sh 的迭代验证——发版触发的是完整四端构建，
+# 改构建脚本时用它快速验证，不必每次都发 tag。
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 要验证的目标
+        type: choice
+        options:
+          - linux-x64
+          - macos-arm64
+          - both
+        default: both
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            os: ubuntu-22.04
+          - target: macos-arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建 bvc2 转码器
+        run: bash scripts/build_bvc2_ffmpeg_unix.sh ${{ matrix.target }}
+
+      - name: 上传产物（供人工取用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: bvc2-${{ matrix.target }}
+          path: build/bvc2-ffmpeg/
+          if-no-files-found: error

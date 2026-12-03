@@ -36,9 +36,18 @@ OUT="$REPO_ROOT/build/bvc2-ffmpeg/$ARCH_DIR"
 LIBREMPEG_COMMIT=3c6e03253f529ce4ff6c2c7740b4507cff29ffff
 LIBREMPEG_SHA256=934d71c56018e8275c685f9eb3f818c988ea399e03fe67c35c9938a25f6b8e87
 X264_COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
-X264_SHA256_GZ=38d34b2799fa1cdba95cd79e212449dabde3631a5207b1402a1099d2c511164c
+# x264 的这个哈希是 **gzip 解压后 tar 内容** 的 sha256（不是压缩包的）。
+X264_SHA256_TAR=38d34b2799fa1cdba95cd79e212449dabde3631a5207b1402a1099d2c511164c
 
 JOBS="$( (command -v nproc >/dev/null && nproc) || sysctl -n hw.ncpu || echo 4)"
+
+# 跨平台 sha256：macOS 没有 sha256sum（只有 shasum -a 256），统一走 python3。
+sha256_file() {
+  python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+}
+sha256_gzip() {
+  python3 -c 'import gzip,hashlib,sys;print(hashlib.sha256(gzip.open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+}
 
 mkdir -p "$SRC" "$BUILD" "$LOGS" "$OUT"
 cd "$WORK"
@@ -49,7 +58,9 @@ fetch_sources() {
     local arc="$WORK/librempeg.tar.gz"
     [ -f "$arc" ] || curl -fsSL --retry 3 --max-time 900 \
       -o "$arc" "https://codeload.github.com/librempeg/librempeg/tar.gz/$LIBREMPEG_COMMIT"
-    echo "$LIBREMPEG_SHA256  $arc" | sha256sum -c - >/dev/null
+    local got
+    got="$(sha256_file "$arc")"
+    [ "$got" = "$LIBREMPEG_SHA256" ] || { echo "librempeg archive mismatch: $got" >&2; exit 1; }
     tar xzf "$arc" -C "$SRC"
   fi
   if [ ! -d "$SRC/x264-$X264_COMMIT" ]; then
@@ -57,7 +68,9 @@ fetch_sources() {
     local arc="$WORK/x264.tar.gz"
     [ -f "$arc" ] || curl -fsSL --retry 3 --max-time 900 \
       -o "$arc" "https://codeload.github.com/mirror/x264/tar.gz/$X264_COMMIT"
-    echo "$X264_SHA256_GZ  $(gzip -dc "$arc" | sha256sum | cut -d' ' -f1)" | sha256sum -c - >/dev/null
+    local got
+    got="$(sha256_gzip "$arc")"
+    [ "$got" = "$X264_SHA256_TAR" ] || { echo "x264 source mismatch: $got" >&2; exit 1; }
     tar xzf "$arc" -C "$SRC"
   fi
   echo "[fetch] done"

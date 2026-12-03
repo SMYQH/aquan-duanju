@@ -37,7 +37,8 @@ LIBREMPEG_COMMIT=3c6e03253f529ce4ff6c2c7740b4507cff29ffff
 LIBREMPEG_SHA256=934d71c56018e8275c685f9eb3f818c988ea399e03fe67c35c9938a25f6b8e87
 X264_COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 # x264 的这个哈希是 **gzip 解压后 tar 内容** 的 sha256（不是压缩包的）。
-X264_SHA256_TAR=38d34b2799fa1cdba95cd79e212449dabde3631a5207b1402a1099d2c511164c
+# 本地与 CI 实测一致（codeload.github.com/mirror/x264 同 commit）。
+X264_SHA256_TAR=df62afece4eecef8ddf196f115dfec6e936a21b04ec2117a0f4e412de29b20e5
 
 JOBS="$( (command -v nproc >/dev/null && nproc) || sysctl -n hw.ncpu || echo 4)"
 

@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.12.36 (2026-12-03)
+
+### 新增
+
+- **Linux / macOS 补齐 bytevc2 转码器**：bytevc2 转码专用 ffmpeg 改为由 CI 在各平台原生构建（macOS 产物无法交叉编译），Linux x64 与 macOS arm64 的发布产物现在都带转码器，红果 bytevc2 分集在这两端也能播放。
+
 ## 1.12.35 (2026-12-03)
 
 ### 修复

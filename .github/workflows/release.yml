@@ -326,6 +326,12 @@ jobs:
       - name: 构建 unicorn 静态库（v5 摘要核心）
         run: python3 scripts/build_unicorn.py --linux
 
+      # bytevc2 转码专用 ffmpeg（精简构建：只有 file/pipe，无网络栈/HLS）。
+      # macOS 二进制无法交叉编译，必须在各平台原生构建（Linux 同理，保持一致）。
+      - name: 构建 bvc2 转码器（bytevc2 解码器）
+        timeout-minutes: 20
+        run: bash scripts/build_bvc2_ffmpeg_unix.sh linux-x64
+
       - name: 构建并打包（Go 核心 + flutter build linux + tar.gz）
         run: python3 scripts/build_linux.py --version "$TAG_VERSION"
 
@@ -374,6 +380,12 @@ jobs:
 
       - name: 构建 unicorn 静态库（v5 摘要核心）
         run: python3 scripts/build_unicorn.py --macos
+
+      # bytevc2 转码专用 ffmpeg：macOS 产物无法交叉编译，必须在 macOS runner 上
+      # 原生构建。产物会被 build_macos.py 拷进 .app/Contents/MacOS/ 并一起签名。
+      - name: 构建 bvc2 转码器（bytevc2 解码器）
+        timeout-minutes: 25
+        run: bash scripts/build_bvc2_ffmpeg_unix.sh macos-arm64
 
       - name: 构建并打包（Go 核心 dylib + flutter build macos + zip）
         run: python3 scripts/build_macos.py --version "$TAG_VERSION"

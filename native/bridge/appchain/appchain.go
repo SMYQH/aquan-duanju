@@ -14,7 +14,7 @@
 //   - video_model/v1 × 3 host（aid 1967 novelapp 短剧画像）降级；
 //   - 五件套签名头（x-ss-req-ticket/x-khronos/x-ladon/x-argus/x-ss-stub，
 //     经 vendor P8 导出），不带 gorgon/helios/medusa（11-10 对照实测多余头=空响应）；
-//   - 设备持久化复用（换新设备=撞风控限额）+ 空响应节流轮换 + 新设备同步窗口。
+//   - 设备持久化复用；首次创建档案后等待设备信息同步。
 //
 // 生态故障期本链路会持续空响应（预期行为）：熔断器连续全空 2 轮后暂停 30 分钟，
 // 到点自动恢复尝试——不阻塞 web 主通道（webplay），坏时零伤害，服务端放风时
@@ -41,7 +41,6 @@ var ErrUnavailable = errors.New("appchain: anonymous playback unavailable")
 const (
 	resolveBudget   = 20 * time.Second // 单次 Resolve 总预算
 	requestTimeout  = 8 * time.Second  // 单请求超时
-	rotateCooldown  = 10 * time.Minute // 两次重注册最小间隔（防注册风暴）
 	breakerOpenFor  = 30 * time.Minute // 连续全空后的熔断时长
 	breakerFailures = 2                // 触发熔断的连续全空轮数
 )
@@ -49,12 +48,11 @@ const (
 // freshSyncWait 是新注册设备的跨集群同步等待（var 仅为测试可缩）。
 var freshSyncWait = 1500 * time.Millisecond
 
-// 进程级熔断与轮换节流状态（跨重启重置无妨：重新尝试的成本可控）。
+// 进程级取流熔断状态。
 var (
-	stateMu      sync.Mutex
-	failStreak   int
-	openUntil    time.Time
-	lastRotateAt time.Time
+	stateMu    sync.Mutex
+	failStreak int
+	openUntil  time.Time
 )
 
 func breakerOpen() bool {
@@ -77,18 +75,6 @@ func noteSuccess() {
 	defer stateMu.Unlock()
 	failStreak = 0
 	openUntil = time.Time{}
-}
-
-func rotateAllowed() bool {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	return time.Now().Sub(lastRotateAt) >= rotateCooldown
-}
-
-func noteRotate() {
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	lastRotateAt = time.Now()
 }
 
 // Resolve 用 App 匿名链路解析一集的播放模型。
@@ -126,17 +112,6 @@ func Resolve(ctx context.Context, client *http.Client, profilePath, episodeID st
 	if perr == nil {
 		noteSuccess()
 		return finalizeKey(pb)
-	}
-	// 空响应轮换：重注册一台设备再试一轮（节流，防注册风暴）。
-	if rotateAllowed() {
-		noteRotate()
-		if dev2, rerr := rotateDevice(ctx, client, profilePath); rerr == nil {
-			sleepCtx(ctx, freshSyncWait)
-			if pb2, err2 := resolveWithDevice(ctx, client, dev2, episodeID); err2 == nil {
-				noteSuccess()
-				return finalizeKey(pb2)
-			}
-		}
 	}
 	noteFailure()
 	return nil, model.ContentKey{}, fmt.Errorf("%w: %v", ErrUnavailable, perr)

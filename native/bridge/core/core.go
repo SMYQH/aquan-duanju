@@ -136,10 +136,17 @@ func call(handle int32, method, argsJSON string) string {
 			return envelopeJSON(nil, fmt.Errorf("%w: arguments: %v", sdk.ErrInvalidOptions, err))
 		}
 	}
-	v, err := callWithDeviceHeal(context.Background(), c, func(ctx context.Context) (any, error) {
-		return m(ctx, c, a)
-	})
-	return envelopeJSON(v, err)
+	ctx := context.Background()
+	switch method {
+	case "resolvePlayback", "resolvePlaybackWeb", "restoreMissingPlaybackProfile":
+		v, err := m(ctx, c, a)
+		return envelopeJSON(v, err)
+	default:
+		v, err := callWithDeviceHeal(ctx, c, func(ctx context.Context) (any, error) {
+			return m(ctx, c, a)
+		})
+		return envelopeJSON(v, err)
+	}
 }
 
 // Guard 用 defer recover() 包住一次 Dart 可调的导出调用：panic 一律转成
@@ -591,6 +598,11 @@ var methods = map[string]method{
 			case <-time.After(400 * time.Millisecond):
 			}
 			pb, key, err = webplay.Resolve(ctx, nil, seriesID, episodeID, definition)
+		}
+		if errors.Is(err, webplay.ErrLoginRequired) ||
+			errors.Is(err, sdk.ErrAuthenticationRequired) ||
+			errors.Is(err, sdk.ErrRateLimited) {
+			return nil, withDiagnostic(err, chainFailureDiagnostic(verr, nil))
 		}
 		if err != nil && pb == nil && tryApp {
 			// 旧 App 匿名链路第三兜底：失败同样丢弃、返回 web 通道原错误。

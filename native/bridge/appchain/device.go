@@ -1,7 +1,7 @@
 package appchain
 
 // 设备存储：进程内缓存 + 与 SDK 档案同目录的 aquan_appchain_device.json 持久化。
-// 复用优先（每次换新设备=永远零信任，容易撞风控限额）；只有显式轮换才重注册。
+// 播放请求复用已有设备。
 
 import (
 	"context"
@@ -49,19 +49,6 @@ func currentDevice(ctx context.Context, client *http.Client, profilePath string)
 	memDevice = d
 	persistDeviceLocked(profilePath, d)
 	return memDevice, true, nil
-}
-
-// rotateDevice 强制重注册并替换缓存与落盘（空响应轮换路径，节流由调用方负责）。
-func rotateDevice(ctx context.Context, client *http.Client, profilePath string) (*device, error) {
-	deviceMu.Lock()
-	defer deviceMu.Unlock()
-	d, err := registerDevice(ctx, client)
-	if err != nil {
-		return nil, err
-	}
-	memDevice = d
-	persistDeviceLocked(profilePath, d)
-	return d, nil
 }
 
 // ResetDevice 丢弃缓存设备（诊断入口用；下次 Resolve 现场重注册）。

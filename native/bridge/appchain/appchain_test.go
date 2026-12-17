@@ -19,7 +19,7 @@ func modelEnvelope(eid, mainURL string) string {
 		`"codec_type":"h264","definition":"720p","vwidth":720,"vheight":1280}}}}}}`, eid, mainURL)
 }
 
-// resetState 还原进程级状态（设备缓存/熔断/轮换节流），并缩短同步窗口加速测试。
+// resetState 清理设备缓存和取流熔断状态，并缩短同步窗口。
 func resetState() {
 	deviceMu.Lock()
 	memDevice = nil
@@ -27,7 +27,6 @@ func resetState() {
 	stateMu.Lock()
 	failStreak = 0
 	openUntil = time.Time{}
-	lastRotateAt = time.Time{}
 	stateMu.Unlock()
 	freshSyncWait = time.Millisecond
 }
@@ -208,15 +207,15 @@ func TestResolveCircuitBreaker(t *testing.T) {
 			t.Fatalf("round %d: err = %v", i, err)
 		}
 	}
-	breakerOpen() // 断言熔断已打开
+	hitsBeforeBreaker := atomic.LoadInt32(&upstreamHits)
 	_, _, err := Resolve(context.Background(), empty.Client(), "", eid)
 	if err == nil || !strings.Contains(err.Error(), "circuit open") {
 		t.Fatalf("err = %v, want circuit open", err)
 	}
-	hits := atomic.LoadInt32(&upstreamHits)
-	_ = hits
-	// 注册节流：两次 Resolve 共 1 次初始注册 + 1 次轮换重注册 = 2。
-	if got := atomic.LoadInt32(&regHits); got != 2 {
-		t.Errorf("register hits = %d, want 2 (initial + one throttled rotation)", got)
+	if got := atomic.LoadInt32(&upstreamHits); got != hitsBeforeBreaker {
+		t.Errorf("playback requests after breaker opened = %d", got-hitsBeforeBreaker)
+	}
+	if got := atomic.LoadInt32(&regHits); got != 1 {
+		t.Errorf("register hits = %d, want only the initial registration", got)
 	}
 }

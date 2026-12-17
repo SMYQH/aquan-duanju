@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -79,6 +81,25 @@ func TestWithDiagnosticKeepsErrorContract(t *testing.T) {
 	}
 	if out := envelopeJSON(nil, base); strings.Contains(out, "diagnostic") {
 		t.Fatalf("无诊断的信封形状不变: %s", out)
+	}
+}
+
+func TestRestoreMissingPlaybackProfilePreservesExistingProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.json")
+	const original = `{"device_id":"123456789"}`
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := new(sdk.Client)
+	rememberProfilePath(client, path)
+	t.Cleanup(func() { profilePaths.Delete(client) })
+
+	if _, err := methods["restoreMissingPlaybackProfile"](context.Background(), client, nil); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil || string(stored) != original {
+		t.Fatalf("existing profile changed: %q, %v", stored, err)
 	}
 }
 

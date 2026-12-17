@@ -15,28 +15,29 @@ import 'package:flutter_test/flutter_test.dart';
 /// 修复：Video 常驻 + 未就绪时叠黑幕；进页即预解析首集（`_prefetched`
 /// 命中则 `_openEpisode` 零等待）。
 void main() {
-  final source =
-      File('lib/screens/player_screen.dart').readAsStringSync();
+  final source = File('lib/screens/player_screen.dart').readAsStringSync();
 
   test('Video 不再被 _prepared 硬门控（首帧不等 open 完成）', () {
-    final buildVideo =
-        source.indexOf('Widget _buildVideo(BuildContext context)');
+    final buildVideo = source.indexOf(
+      'Widget _buildVideo(BuildContext context)',
+    );
     expect(buildVideo, greaterThan(0));
     final end = source.indexOf('/// 桌面「铺满」', buildVideo);
     expect(end, greaterThan(buildVideo));
     final body = source.substring(buildVideo, end);
     // 旧实现：`if (!_prepared) { return Container(color: videoBlack); }`
     // —— Video 根本不建树（首播黑屏）。新实现不得再有这种早退。
-    expect(body, isNot(contains('return Container(')),
-        reason: 'Video 不得再因 _prepared 早退（首播黑屏 1~2 秒）');
+    expect(
+      body,
+      isNot(contains('return Container(')),
+      reason: 'Video 不得再因 _prepared 早退（首播黑屏 1~2 秒）',
+    );
     expect(body, contains('Video('));
     // 未就绪时用黑幕覆盖在 Video 之上，而不是不挂载。
     expect(body, contains('if (!_prepared)'));
-    expect(body,
-        contains('ColoredBox(color: PlayerOverlayTokens.videoBlack)'));
+    expect(body, contains('ColoredBox(color: PlayerOverlayTokens.videoBlack)'));
     // Video 必须排在黑幕之前（黑幕是后加的覆盖层）。
-    expect(body.indexOf('Video('),
-        lessThan(body.indexOf('if (!_prepared)')));
+    expect(body.indexOf('Video('), lessThan(body.indexOf('if (!_prepared)')));
   });
 
   test('进页即预解析首集，与页面转场并行', () {
@@ -44,21 +45,30 @@ void main() {
     final init = source.indexOf('void initState()');
     final initEnd = source.indexOf('void didChangeDependencies()', init);
     final body = source.substring(init, initEnd);
-    expect(body, contains('_prefetchFirst()'),
-        reason: '首集取流必须在 initState 就挂上，不能等 _openEpisode');
+    expect(
+      body,
+      contains('_prefetchFirst()'),
+      reason: '首集取流必须在 initState 就挂上，不能等 _openEpisode',
+    );
     // 预热与开挂并行：预热在前、开挂在后。
-    expect(body.indexOf('_prefetchFirst()'),
-        lessThan(body.indexOf('_openEpisode(')));
+    expect(
+      body.indexOf('_prefetchFirst()'),
+      lessThan(body.indexOf('_openEpisode(')),
+    );
   });
 
   test('预热失败静默，且复用既有 _prefetched 缓存机制', () {
-    final start = source.indexOf('void _prefetchFirst()');
-    expect(start, greaterThan(0));
-    final end = source.indexOf('// ---------- 弹幕 ----------', start);
+    final start = source.indexOf('Future<void> _prefetchEpisode(int index)');
+    final end = source.indexOf('/// 预取下一集弹幕', start);
     final body = source.substring(start, end);
-    expect(body, contains('onError: (_) {}'),
-        reason: '预热失败必须静默，不能影响正常起播');
-    expect(body, contains('_prefetched[_index] = pb'));
+    expect(body, contains('if (playbackStopsLookup(error)) return;'));
+    expect(body, contains('generation == _prefetchGeneration'));
+    expect(body, contains('_prefetched[index] = resolved;'));
+    expect(source, contains('_prefetchFirst() => _prefetchEpisode(_index);'));
+    expect(
+      source,
+      contains('_prefetchNext(int index) => _prefetchEpisode(index + 1);'),
+    );
     // 复用既有命中机制：_openEpisode 取 _prefetched 且校验有效期。
     expect(source, contains('prefetchUsable(cached, DateTime.now())'));
   });
@@ -72,7 +82,6 @@ void main() {
     final controls = source.indexOf('_buildControls(context)');
     final loadError = source.indexOf('_buildLoadError(context)');
     expect(controls, greaterThan(0));
-    expect(loadError, greaterThan(controls),
-        reason: '错误面板必须排在控制栏之后（命中优先级更高）');
+    expect(loadError, greaterThan(controls), reason: '错误面板必须排在控制栏之后（命中优先级更高）');
   });
 }

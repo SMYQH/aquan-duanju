@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -631,6 +632,22 @@ var methods = map[string]method{
 	},
 	"resetDevice": noArgs(func(ctx context.Context, c *sdk.Client) (any, error) {
 		return nil, c.ResetDevice(ctx)
+	}),
+	// DeviceID loads the saved profile or initializes it when missing.
+	"restoreMissingPlaybackProfile": noArgs(func(ctx context.Context, c *sdk.Client) (any, error) {
+		path := profilePathOf(c)
+		if path == "" {
+			return nil, sdk.ErrInvalidOptions
+		}
+		_, err := os.Lstat(path)
+		if err == nil {
+			return nil, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		_, err = c.DeviceID(ctx)
+		return nil, err
 	}),
 	// 预热 V5 会话（设备 / 官方素材 / mssdk 令牌），不请求播放模型，
 	// 因此不消耗每台匿名设备的播放模型配额。无 cgo 时是 no-op。

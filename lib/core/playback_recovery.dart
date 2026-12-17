@@ -1,4 +1,46 @@
+import 'aqua_error.dart';
 import 'playback_failure.dart';
+
+bool playbackNeedsLocalProfile(Object? error) =>
+    error is AquaException && error.code == AquaCode.profileNotFound;
+
+bool playbackNeedsAccess(Object? error) =>
+    error is AquaException &&
+    switch (error.code) {
+      AquaCode.anonymousLimited ||
+      AquaCode.deviceRejected ||
+      AquaCode.challengeRequired ||
+      AquaCode.authenticationRequired ||
+      AquaCode.webLoginRequired => true,
+      _ => false,
+    };
+
+bool playbackStopsLookup(Object error) =>
+    error is AquaException &&
+    (playbackNeedsAccess(error) ||
+        playbackNeedsLocalProfile(error) ||
+        error.code == AquaCode.sourceBlocked ||
+        error.code == AquaCode.rateLimited);
+
+Duration playbackRetryDelay(Object error) {
+  if (error is! AquaException || error.code != AquaCode.rateLimited) {
+    return Duration.zero;
+  }
+  return error.retryAfterMs > 0
+      ? Duration(milliseconds: error.retryAfterMs)
+      : const Duration(seconds: 3);
+}
+
+String playbackLoadErrorText(Object error) {
+  if (error is! AquaException) return '加载失败，请稍后再试';
+  return switch (error.code) {
+    AquaCode.profileNotFound => '本机的匿名设备档案缺失，重试时会先恢复档案',
+    AquaCode.anonymousLimited => '匿名访问已达到上限，请在红果 App 登录后观看',
+    AquaCode.deviceRejected => '红果暂时拒绝当前设备访问，请在红果 App 检查访问状态',
+    AquaCode.challengeRequired => '红果要求验证，请在红果 App 完成验证',
+    _ => error.friendlyText,
+  };
+}
 
 /// 播放失败后的自动恢复决策（纯逻辑，[player_screen] 集成方执行动作）。
 ///
@@ -19,7 +61,7 @@ enum RecoveryAction { none, immediateFallback, debounceFallback, finalize }
 /// 里反复折腾（每次都保留位置的换线对用户仍是打扰）。
 class PlaybackRecoveryBudget {
   PlaybackRecoveryBudget({int maxAttempts = defaultMaxAttempts})
-      : maxAttempts = maxAttempts < 1 ? defaultMaxAttempts : maxAttempts;
+    : maxAttempts = maxAttempts < 1 ? defaultMaxAttempts : maxAttempts;
 
   static const int defaultMaxAttempts = 6;
 

@@ -21,7 +21,6 @@ import '../cli/player_bus.dart';
 import '../core/aqua_api.dart';
 import '../core/bili/api.dart' as bili;
 import '../core/danmaku/danmaku_repository.dart';
-import '../core/auto_retry.dart';
 import '../core/cast/cast_diagnostics.dart';
 import '../core/cast/cast_feature_flags.dart';
 import '../core/cast/relay_dirs.dart';
@@ -391,6 +390,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 连播预解析：集下标 → 已解析的播放结果（本会话内复用）。
   final Map<int, PlaybackResult> _prefetched = {};
+  int _prefetchGeneration = 0;
 
   double? _dragStartPos;
   double? _seekPreviewMs;
@@ -403,6 +403,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   static const double _verticalSwipeThreshold = 60;
 
   Object? _loadError;
+  DateTime? _retryAllowedAt;
   bool _loadingStream = true;
   String? _preparingMessage;
   bool _fittedWindow = false;
@@ -1551,7 +1552,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     int index,
     Duration startAt, {
     bool manual = false,
+    bool retry = false,
   }) async {
+    final restoreProfile = retry && playbackNeedsLocalProfile(_loadError);
+    if (retry) {
+      _prefetchGeneration++;
+      _prefetched.clear();
+    }
     final epoch = ++_openEpoch;
     _autoRetryTimer?.cancel();
     _bufferTimer?.cancel();
@@ -1612,8 +1619,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       _duration = Duration.zero;
       _danmakuEpoch++;
       _loadingStream = true;
-      _preparingMessage = null;
+      _preparingMessage = restoreProfile ? '正在恢复本机设备档案…' : null;
       _loadError = null;
+      _retryAllowedAt = null;
       _playback = null;
       _selectedDefinition = null;
       _definitions = const [];
@@ -1652,30 +1660,17 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
 
       final api = scope.api;
+      if (restoreProfile) {
+        await api.restoreMissingPlaybackProfile();
+        if (_disposed || epoch != _openEpoch) return;
+        setState(() => _preparingMessage = null);
+      }
       final quality = _quality;
       // 连播预解析命中直接用（过期则重新解析），换集零等待。
       final cached = _prefetched.remove(index);
       PlaybackResult? resolved =
           cached != null && prefetchUsable(cached, DateTime.now()) ? cached : null;
-      // 红果官方 App 取流接口自 2026-10-15 起对第三方客户端封死（返回空 body），
-      // 先走官网 protected/play-info 通道；失败或空流时回落旧接口，
-      // 以兼容非红果剧集和通道临时不可用。
       if (resolved == null) {
-        // 11-19：游客墙（403 protected_playback_unavailable）不再直接抛错。
-        //
-        // 原实现假设「游客墙换设备/回落旧接口都无效」，遇到
-        // `webLoginRequired` 立刻 rethrow。但用户日志实证相反：
-        // 第 8 集 webplay 报 403 后，回落 appchain 通道能正常取到流
-        // （19:32:35 失败 → 19:32:53 再点即走 appchain 开播成功，
-        // 表现为「第一次点集失败、再点一次才好」）。
-        // 改为：记住该错误先回落，只有回落也失败才把准确的游客墙错误
-        // 抛给错误面板，避免无谓的失败首击。
-        //
-        // 11-20：解析链瞬时失败（v5 签名时好时坏，同一集隔几秒再点就好）
-        // 自动重试一次整条链路，不让用户手动点第二下；两次都失败才进
-        // 错误面板（游客墙 403 虽确定性，但链首 v5 腿是瞬时的，重试仍有
-        // 机会成功）。
-        AquaException? webLoginError;
         AquaException? lastResolveError;
         for (var attempt = 1; attempt <= 2 && resolved == null; attempt++) {
           if (attempt > 1) {
@@ -1694,12 +1689,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             }
           } catch (e) {
             if (_disposed || epoch != _openEpoch) return;
-            if (e is AquaException && e.code == AquaCode.sourceBlocked) {
-              rethrow;
-            }
-            if (e is AquaException && e.code == AquaCode.webLoginRequired) {
-              webLoginError = e;
-            }
+            if (playbackStopsLookup(e)) rethrow;
             if (e is AquaException) lastResolveError = e;
             // 整条链都失败时 Go 侧把 v5 的失败原因挂在异常上，这里要带进日志。
             ErrorLog.instance.record(
@@ -1717,9 +1707,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               }
             } catch (e) {
               if (_disposed || epoch != _openEpoch) return;
-              if (e is AquaException && e.code == AquaCode.sourceBlocked) {
-                rethrow;
-              }
+              if (playbackStopsLookup(e)) rethrow;
               if (e is AquaException) lastResolveError = e;
               ErrorLog.instance.record('播放',
                   '旧接口回落失败${attempt > 1 ? '（自动重试）' : ''}: $e');
@@ -1727,8 +1715,6 @@ class _PlayerScreenState extends State<PlayerScreen>
           }
         }
         if (resolved == null) {
-          // 回落也失败：游客墙错误更能解释原因（比笼统的网络失败准）。
-          if (webLoginError != null) throw webLoginError;
           if (lastResolveError != null) throw lastResolveError;
           throw AquaException(
               code: AquaCode.contentUnavailable,
@@ -1790,12 +1776,25 @@ class _PlayerScreenState extends State<PlayerScreen>
         '${diagnostic.isEmpty ? '' : ' · 诊断: ${_clipForLog(diagnostic, 400)}'}',
         stack,
       );
-      setState(() {
-        _loadError = e;
-        _loadingStream = false;
-      });
+      _showLoadError(e);
       _schedulePlaybackAutoRetry();
     }
+  }
+
+  void _showLoadError(Object error) {
+    _fallbackTimer?.cancel();
+    _fallbackTimer = null;
+    _loadWatchdog?.cancel();
+    _bufferTimer?.cancel();
+    _cancelQualityUpgradeProbe();
+    final delay = playbackRetryDelay(error);
+    setState(() {
+      _loadError = error;
+      _retryAllowedAt = delay == Duration.zero ? null : DateTime.now().add(delay);
+      _loadingStream = false;
+      _preparingMessage = null;
+      _playbackFailure = null;
+    });
   }
 
   /// 取流空响应的自动重试（最多 2 次，间隔 1.2s）。
@@ -1819,7 +1818,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         '播放',
         '取流空响应自动重试 $_autoRetryCount/2',
       );
-      unawaited(_openEpisode(_index, _retryStartAt, manual: false));
+      unawaited(_openEpisode(_index, _retryStartAt, retry: true));
     });
   }
 
@@ -2097,33 +2096,41 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 当前集开播后预解析下一集；静默失败（离线/限流都不影响当前播放）。
   /// 路由与主路径一致：官网/v5 通道优先，空流/失败回落旧接口。
-  void _prefetchNext(int index) {
-    final next = index + 1;
-    if (next >= widget.episodes.length) return;
-    if (_prefetched.containsKey(next)) return;
-    final ep = widget.episodes[next];
-    if (!ep.playable) return;
-    final api = AppScope.read(context).api;
-    void fallback() {
-      if (_disposed) return;
-      api.resolvePlayback(ep.id).then((pb2) {
-        if (_disposed) return;
-        _prefetched[next] = pb2;
-      }, onError: (_) {});
-    }
+  void _prefetchNext(int index) => _prefetchEpisode(index + 1);
 
-    api.resolvePlaybackWeb(widget.series.id, ep.id, definition: '720p').then(
-      (pb) {
-        if (_disposed) return;
-        if (pb.playback.streams.isNotEmpty) {
-          _prefetched[next] = pb;
-          return;
-        }
-        fallback();
-      },
-      // webplay 抛错（含 403 游客墙）同样回落。
-      onError: (_) => fallback(),
-    );
+  Future<void> _prefetchEpisode(int index) async {
+    if (index >= widget.episodes.length || _prefetched.containsKey(index)) {
+      return;
+    }
+    final episode = widget.episodes[index];
+    if (!episode.playable) return;
+    final generation = _prefetchGeneration;
+    final api = AppScope.read(context).api;
+    bool isCurrent() => !_disposed && generation == _prefetchGeneration;
+
+    PlaybackResult? resolved;
+    try {
+      resolved = await api.resolvePlaybackWeb(
+        widget.series.id,
+        episode.id,
+        definition: '720p',
+      );
+    } catch (error) {
+      if (playbackStopsLookup(error)) return;
+    }
+    if (!isCurrent()) return;
+    if (resolved == null ||
+        !resolved.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
+      try {
+        resolved = await api.resolvePlayback(episode.id);
+      } catch (_) {
+        return;
+      }
+    }
+    if (isCurrent() &&
+        resolved.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
+      _prefetched[index] = resolved;
+    }
   }
 
   /// 预取下一集弹幕：切集时 [DanmakuRepository] 直接命中已覆盖区间，
@@ -2162,34 +2169,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 失败静默：预热只是加速，取流失败仍走主路径的正常报错。
   ///
-  /// 11-19：webplay 抛错（含游客墙 403）时也要回落旧接口 —— 否则这一集
-  /// 永远预热不中，首播又退回到主路径的串行取流。
-  void _prefetchFirst() {
-    if (_prefetched.containsKey(_index)) return;
-    final ep = widget.episodes[_index];
-    if (!ep.playable) return;
-    final api = AppScope.read(context).api;
-    void fallback() {
-      if (_disposed) return;
-      api.resolvePlayback(ep.id).then((pb2) {
-        if (_disposed) return;
-        _prefetched[_index] = pb2;
-      }, onError: (_) {});
-    }
-
-    api.resolvePlaybackWeb(widget.series.id, ep.id, definition: '720p').then(
-      (pb) {
-        if (_disposed) return;
-        if (pb.playback.streams.isNotEmpty) {
-          _prefetched[_index] = pb;
-          return;
-        }
-        fallback();
-      },
-      // webplay 抛错（含 403 游客墙）同样回落，别让这一集白白错过预热。
-      onError: (_) => fallback(),
-    );
-  }
+  void _prefetchFirst() => _prefetchEpisode(_index);
 
   // ---------- 弹幕 ----------
 
@@ -2303,7 +2283,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 播放位置事件：UI、SMTC、换线取消、历史节流、片尾跳过统一入口。
   void _onPosition(Duration position) {
-    if (!mounted || _disposed || _loadingStream) return;
+    if (!mounted || _disposed || _loadingStream || _loadError != null) return;
     // 真在播放（≥3s）→ 加载超时兜底解除。
     if (position > const Duration(seconds: 3)) _loadWatchdog?.cancel();
 
@@ -2513,7 +2493,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// - 已播放超过 15 秒的晚期错误不自动换线，避免打断正常观看；
   /// - 候选耗尽后进错误面板（含诊断复制）。
   Future<void> _onPlaybackError(String error) async {
-    if (_disposed || _loadingStream) return;
+    if (_disposed || _loadingStream || _loadError != null) return;
     if (_errorScope.isStale(error)) {
       // 上一次尝试的残留错误（mpv 异步事件不带 loadfile 身份）：只留诊断
       // 日志，不进风暴守卫/预算/健康分，防止旧错误把新尝试打死（11-21 真机
@@ -2658,6 +2638,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           // 快速失败路径已给出更具体的错误面板（如密钥缺失），别用
           // 重解析异常的泛化分类覆盖它。
           _playbackFailure == null &&
+          _loadError == null &&
           mounted &&
           !_disposed &&
           epoch == _openEpoch) {
@@ -2677,24 +2658,22 @@ class _PlayerScreenState extends State<PlayerScreen>
     try {
       _showOsd(AppIcons.refresh, '播放地址可能已过期，正在重新解析…');
       final api = AppScope.read(context).api;
-      PlaybackResult pb;
+      PlaybackResult? web;
       try {
-        pb = await api.resolvePlaybackWeb(
+        web = await api.resolvePlaybackWeb(
           widget.series.id,
           ep.id,
           definition: _quality == '480p' ? '480p' : '720p',
         );
-        if (!pb.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
-          pb = await api.resolvePlayback(ep.id);
-        }
       } on AquaException catch (e) {
-        if (e.code == AquaCode.webLoginRequired ||
-            e.code == AquaCode.sourceBlocked) {
-          rethrow;
-        }
-        if (_disposed || epoch != _openEpoch) return false;
-        pb = await api.resolvePlayback(ep.id);
+        if (playbackStopsLookup(e)) rethrow;
+        ErrorLog.instance.record('播放', '重解析取流失败：${errorLogText(e)}');
       }
+      if (_disposed || epoch != _openEpoch) return false;
+      var pb = web != null &&
+              web.playback.streams.any((s) => s.url.trim().isNotEmpty)
+          ? web
+          : await api.resolvePlayback(ep.id);
       if (_disposed || epoch != _openEpoch) return false;
       final converted = await _tryTranscodeBytevc2(api, pb, ep, quality);
       if (_disposed || epoch != _openEpoch) return false;
@@ -2713,6 +2692,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // `_rawPlaybackError` 是失败分类的输入，保持不带诊断附注的原文。
       _rawPlaybackError = '$e';
       _logBuffer.add('[error] ${errorLogText(e)}');
+      if (playbackStopsLookup(e)) _showLoadError(e);
       return false;
     }
   }
@@ -3057,7 +3037,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _onEnded() {
-    if (_episodeEnded || _disposed || _loadingStream) return;
+    if (_episodeEnded || _disposed || _loadingStream || _loadError != null) {
+      return;
+    }
     // 异常 EOF 防误判（用户实测：长时间加载不出来 → broken stream 也发
     // completed → 被当正常播完 → 历史误标「已看完」+ 连跳集数）。
     // 三重独立证据见 trustPlaybackCompletion：位置真实到达终点 + 时长真值
@@ -5047,33 +5029,34 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  /// 重置匿名设备后立刻重新解析并播放当前集。
-  ///
-  /// 「当前设备已达到匿名访问上限 / 设备被拒绝 / 取流接口没给地址」都可能只是
-  /// 这台匿名设备的问题：换一台新注册的设备最直接。放在播放页错误面板里，
-  /// 用户不必退回「我的 → 设置 → 重置匿名设备」再重新进剧。
-  Future<void> _resetDeviceAndReload() async {
-    final api = AppScope.read(context).api;
-    final ok = await resetAnonymousDevice(context, api.resetDevice);
-    if (!ok || _disposed || !mounted) return;
-    // 预解析缓存来自旧设备的一次取流，重置后一律重取，避免继续沿用旧结果。
-    _prefetched.clear();
-    await _openEpisode(_index, _retryStartAt, manual: true);
+  Future<void> _retryCurrentEpisode() async {
+    final error = _loadError;
+    if (_disposed ||
+        _loadingStream ||
+        (error == null && _playbackFailure == null) ||
+        playbackNeedsAccess(error)) {
+      return;
+    }
+    final retryAllowedAt = _retryAllowedAt;
+    if (retryAllowedAt != null) {
+      final remaining = retryAllowedAt.difference(DateTime.now());
+      if (remaining > Duration.zero) {
+        final seconds = (remaining.inMilliseconds / 1000).ceil();
+        _showToast('请求太频繁，请在 $seconds 秒后重试');
+        return;
+      }
+    }
+
+    final position = _position > const Duration(seconds: 10)
+        ? _position
+        : _retryStartAt;
+    await _openEpisode(_index, position, manual: true, retry: true);
   }
 
   Widget _buildLoadError(BuildContext context) {
     final e = _loadError!;
-    final text =
-        e is AquaException ? e.friendlyText : '加载失败，请稍后再试';
-    final detail =
-        e is AquaException ? '${e.code}: ${e.message}' : '$e';
-    // 只有「换台设备真能恢复」的错误才给重置入口。
-    //
-    // `PLAYBACK_UNAVAILABLE` 不属于这一类：它是取流接口返回空 body（服务端
-    // 风控间歇下发），重置设备无效——用户实测连点两次「重置设备并重试」，
-    // 两次都是同一句 anonymous response was empty。这类错误走「重试」+
-    // 自动重试（见 `_schedulePlaybackAutoRetry`）。
-    final canReset = deviceRecoverable(e);
+    final text = playbackLoadErrorText(e);
+    final detail = e is AquaException ? '${e.code}: ${e.message}' : '$e';
     return Center(
       child: Container(
         constraints: const BoxConstraints(maxWidth: 460),
@@ -5106,18 +5089,11 @@ class _PlayerScreenState extends State<PlayerScreen>
               runSpacing: 8,
               alignment: WrapAlignment.center,
               children: [
-                if (canReset)
+                if (!playbackNeedsAccess(e))
                   FilledButton.icon(
-                    onPressed: _resetDeviceAndReload,
-                    icon: const Icon(Icons.autorenew_rounded, size: 18),
-                    label: const Text('重置设备并重试'),
-                  )
-                else
-                  OutlinedButton(
-                    onPressed: () =>
-                        _openEpisode(_index, _retryStartAt, manual: true),
-                    child: const Text('重试',
-                        style: PlayerOverlayTokens.stylePrimary),
+                    onPressed: _retryCurrentEpisode,
+                    icon: const Icon(AppIcons.refresh, size: 18),
+                    label: const Text('重试'),
                   ),
                 OutlinedButton(
                   onPressed: () => Navigator.pop(context),
@@ -5209,15 +5185,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       episodeNumber: ep.number,
       episodeTitle: ep.title,
       quality: _selectedDefinition,
-      onRetry: () => _openEpisode(
-        _index,
-        // 播过一段才失败的用当前位置；否则回到本集目标起点（断点），
-        // 绝不静默归零——那会把用户的断点冲掉（安卓实测教训）。
-        _position > const Duration(seconds: 10)
-            ? _position
-            : _retryStartAt,
-        manual: true,
-      ),
+      onRetry: _retryCurrentEpisode,
       onBack: () => Navigator.pop(context),
     );
   }

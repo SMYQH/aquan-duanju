@@ -477,6 +477,9 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
 
   Future<void> resetDevice() => _client.call('resetDevice');
 
+  Future<void> restoreMissingPlaybackProfile() =>
+      _client.call('restoreMissingPlaybackProfile');
+
   /// 预热 V5 会话（匿名设备 / 官方素材 / mssdk 令牌），不请求播放模型，
   /// 因此不消耗「每台设备一次」的播放配额。
   ///

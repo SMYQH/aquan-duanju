@@ -115,6 +115,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android
+          if-no-files-found: error
           path: dist/
 
   windows:
@@ -266,6 +267,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
+          if-no-files-found: error
           path: |
             build/aquan-windows-x64-*.zip
             build/aquan-windows-x64-*.sha256
@@ -338,6 +340,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux
+          if-no-files-found: error
           path: |
             build/aquan-linux-x64-*.tar.gz
             build/aquan-linux-x64-*.tar.gz.sha256
@@ -393,6 +396,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos
+          if-no-files-found: error
           path: |
             build/aquan-macos-*.zip
             build/aquan-macos-*.zip.sha256

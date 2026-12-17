@@ -69,15 +69,21 @@ type bytevc2Result struct {
 // 进行中的转码任务：key = 缓存键，支持显式取消。
 var (
 	bytevc2Mu    sync.Mutex
-	bytevc2Tasks = map[string]context.CancelFunc{}
+	bytevc2Tasks = map[string]*bytevc2Task{}
 )
+
+type bytevc2Task struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	result any
+	err    error
+}
 
 func cancelBytevc2(cacheKey string) {
 	bytevc2Mu.Lock()
 	defer bytevc2Mu.Unlock()
-	if cancel, ok := bytevc2Tasks[cacheKey]; ok {
-		cancel()
-		delete(bytevc2Tasks, cacheKey)
+	if task := bytevc2Tasks[cacheKey]; task != nil {
+		task.cancel()
 	}
 }
 
@@ -107,7 +113,7 @@ func bytevc2LimitBytes(durationSec int) int64 {
 
 // transcodeBytevc2 把 bytevc2 流转成 H.264/AAC mp4，返回本地文件路径。
 // 调用方（Dart）负责把 fileUrl 交给 media_kit 播放。
-func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
+func transcodeBytevc2(ctx context.Context, raw string) (result any, resultErr error) {
 	var o bytevc2Options
 	if err := json.Unmarshal([]byte(raw), &o); err != nil {
 		return nil, fmt.Errorf("%w: bad options: %v", ErrBytevc2Failed, err)
@@ -133,12 +139,24 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 
 	// 下载 + 转码共用一个总超时：下载通常几秒~几十秒，转码 15~60s。
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 	bytevc2Mu.Lock()
-	bytevc2Tasks[key] = cancel
+	if running := bytevc2Tasks[key]; running != nil {
+		bytevc2Mu.Unlock()
+		select {
+		case <-running.done:
+			return running.result, running.err
+		case <-tctx.Done():
+			return nil, bytevc2ContextError(tctx.Err())
+		}
+	}
+	task := &bytevc2Task{cancel: cancel, done: make(chan struct{})}
+	bytevc2Tasks[key] = task
 	bytevc2Mu.Unlock()
 	defer func() {
-		cancel()
 		bytevc2Mu.Lock()
+		task.result, task.err = result, resultErr
+		close(task.done)
 		delete(bytevc2Tasks, key)
 		bytevc2Mu.Unlock()
 	}()
@@ -146,18 +164,22 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 	// 关键：自建 bvc2 ffmpeg 没有网络栈，必须由 Go 先下载源片。
 	src, dlErr := downloadBytevc2Source(tctx, o)
 	if dlErr != nil {
-		if errors.Is(tctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			return nil, ErrBytevc2Cancelled
-		}
-		if errors.Is(tctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrBytevc2Timeout
+		if err := tctx.Err(); err != nil {
+			return nil, bytevc2ContextError(err)
 		}
 		return nil, fmt.Errorf("%w: download: %v", ErrBytevc2Failed, dlErr)
 	}
 	defer os.Remove(src)
 
-	tmp := out + ".part"
-	_ = os.Remove(tmp)
+	part, err := os.CreateTemp(dir, key+"-*.part")
+	if err != nil {
+		return nil, fmt.Errorf("%w: temp file: %v", ErrBytevc2Failed, err)
+	}
+	tmp := part.Name()
+	defer os.Remove(tmp)
+	if err := part.Close(); err != nil {
+		return nil, fmt.Errorf("%w: temp file close: %v", ErrBytevc2Failed, err)
+	}
 	args := buildBytevc2Args(ffmpeg, o, src, tmp)
 	cmd := exec.CommandContext(tctx, args[0], args[1:]...)
 	stderr, err := cmd.StderrPipe()
@@ -195,7 +217,7 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	var waitErr error
-	loop:
+loop:
 	for {
 		select {
 		case waitErr = <-done:
@@ -203,18 +225,17 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 		case <-tctx.Done():
 			_ = cmd.Process.Kill()
 			<-done
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil, ErrBytevc2Cancelled
-			}
-			return nil, ErrBytevc2Timeout
+			return nil, bytevc2ContextError(tctx.Err())
 		case <-ticker.C:
 			if st, statErr := os.Stat(tmp); statErr == nil && st.Size() >= limit {
 				_ = cmd.Process.Kill()
 				<-done
-				_ = os.Remove(tmp)
 				return nil, ErrBytevc2TooLarge
 			}
 		}
+	}
+	if err := tctx.Err(); err != nil {
+		return nil, bytevc2ContextError(err)
 	}
 	if waitErr != nil {
 		detail := ""
@@ -222,18 +243,22 @@ func transcodeBytevc2(ctx context.Context, raw string) (any, error) {
 		case detail = <-stderrCh:
 		default:
 		}
-		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("%w: %v (%s)", ErrBytevc2Failed, waitErr, redactUrls(strings.TrimSpace(detail)))
 	}
 	if st, statErr := os.Stat(tmp); statErr != nil || st.Size() == 0 || st.Size() >= limit {
-		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("%w: empty or oversized output", ErrBytevc2Failed)
 	}
 	if err := os.Rename(tmp, out); err != nil {
-		_ = os.Remove(tmp)
 		return nil, fmt.Errorf("%w: rename: %v", ErrBytevc2Failed, err)
 	}
 	return bytevc2Result{FileURL: localURL, Cached: false}, nil
+}
+
+func bytevc2ContextError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return ErrBytevc2Cancelled
+	}
+	return ErrBytevc2Timeout
 }
 
 // buildBytevc2Args 构造转码命令。input 必须是本地文件路径：

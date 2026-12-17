@@ -72,12 +72,20 @@ jobs:
           channel: stable
           cache: true
 
+      - name: 构建 unicorn 静态库（v5 摘要核心）
+        run: python3 scripts/build_unicorn.py --linux
+
+      - name: 构建 bvc2 转码器（bytevc2 解码器）
+        timeout-minutes: 20
+        run: bash scripts/build_bvc2_ffmpeg_unix.sh linux-x64
+
       - name: 构建并打包（Go 核心 + flutter build linux + tar.gz）
         run: python3 scripts/build_linux.py --version "$TAG_VERSION"
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux
+          if-no-files-found: error
           path: |
             build/aquan-linux-x64-*.tar.gz
             build/aquan-linux-x64-*.tar.gz.sha256

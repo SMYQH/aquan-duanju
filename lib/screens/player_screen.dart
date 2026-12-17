@@ -404,6 +404,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Object? _loadError;
   bool _loadingStream = true;
+  String? _preparingMessage;
   bool _fittedWindow = false;
 
   /// 电视形态（启动时判定一次，见 TvScope）。
@@ -1551,10 +1552,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     Duration startAt, {
     bool manual = false,
   }) async {
-    _bufferMonitor.reset();
-    _bufferMonitor.onOpen();
-    _startBufferMonitor();
     final epoch = ++_openEpoch;
+    _autoRetryTimer?.cancel();
+    _bufferTimer?.cancel();
+    _loadWatchdog?.cancel();
+    _bufferMonitor.reset();
+    _cancelQualityUpgradeProbe();
     _episodeStartAt = startAt;
     _lastExplicitSeekSec = 0;
     final ep = widget.episodes[index];
@@ -1574,18 +1577,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 用户显式选集：立刻把「想去第 N 集」写进历史。原先只有起播成功且播过
     // 5 秒才落盘，点开失败/秒退就退出的话历史还停在旧集（用户的断点意图丢了）。
     // 自动连播不提前记：起播失败不该挪断点，播起来后节流器照常写。
-    if (manual) {
-      // 用户手动选集算一次新的尝试：自动重试额度重置。
-      _autoRetryCount = 0;
-      _autoRetryTimer?.cancel();
-      _position = startAt;
-      await _recordHistory(
-        finished: false,
-        force: true,
-        episodeIndex: index,
-      );
-      if (_disposed || epoch != _openEpoch) return;
-    }
+    if (manual) _autoRetryCount = 0;
     _playSkip = scope.playSkip.entryFor(widget.series.id);
     _endingHandled = false;
     _watchedSeconds = 0;
@@ -1608,46 +1600,59 @@ class _PlayerScreenState extends State<PlayerScreen>
       effectiveStart = Duration(milliseconds: _playSkip!.openingMs);
       _openingNoticePending = true;
     }
-    // 换集先停掉上一集，避免旧位置事件在解析期间写进新一集的进度。
-    await _engine.stop();
-    if (_disposed || epoch != _openEpoch) return;
     _episodeEnded = false;
+    _playEpoch++;
+    _candidates = const [];
+    _currentVideoStream = null;
+    _armResume(Duration.zero);
     setState(() {
+      _index = index;
+      _prepared = false;
       _position = Duration.zero;
       _duration = Duration.zero;
       _danmakuEpoch++;
       _loadingStream = true;
+      _preparingMessage = null;
       _loadError = null;
       _playback = null;
       _selectedDefinition = null;
       _definitions = const [];
     });
-    await _installMpvOptions();
-    // 已缓存的集直接播本地文件（带密钥解密），不发起任何网络请求。
-    final local = scope.downloads.localEntryOf(ep.id);
-    if (local != null) {
-      if (_disposed || epoch != _openEpoch) return;
-      setState(() {
-        _playback = null;
-        _definitions = local.keyHex.isEmpty ? const [] : const ['本地'];
-        _selectedDefinition = local.keyHex.isEmpty ? null : '本地';
-        _loadingStream = false;
-        _index = index;
-      });
-      await _playLocal(local, effectiveStart);
-      if (_disposed || epoch != _openEpoch) return;
-      _applyOrientation();
-      _updateSmtcMetadata();
-      _syncVideoMedia();
-      _recordHistory(finished: false);
-      _showOpeningNoticeIfNeeded();
-      return;
-    }
     try {
+      // 切集后旧媒体的暂停、进度和结束事件不得落到新集。
+      await _engine.stop();
+      if (_disposed || epoch != _openEpoch) return;
+      if (manual) {
+        await _recordHistory(
+          finished: false,
+          force: true,
+          episodeIndex: index,
+          positionOverride: startAt,
+        );
+        if (_disposed || epoch != _openEpoch) return;
+      }
+      await _installMpvOptions();
+      if (_disposed || epoch != _openEpoch) return;
+      // 已缓存的集直接播本地文件，不发起任何网络请求。
+      final local = scope.downloads.localEntryOf(ep.id);
+      if (local != null) {
+        setState(() {
+          _definitions = local.keyHex.isEmpty ? const [] : const ['本地'];
+          _selectedDefinition = local.keyHex.isEmpty ? null : '本地';
+          _loadingStream = false;
+        });
+        await _playLocal(local, effectiveStart);
+        if (_disposed || epoch != _openEpoch) return;
+        _applyOrientation();
+        _updateSmtcMetadata();
+        _syncVideoMedia();
+        _recordHistory(finished: false);
+        _showOpeningNoticeIfNeeded();
+        return;
+      }
+
       final api = scope.api;
       final quality = _quality;
-      // 新一集解析开始：上一集排下的升级探测作废（结果也不该再采纳）。
-      _cancelQualityUpgradeProbe();
       // 连播预解析命中直接用（过期则重新解析），换集零等待。
       final cached = _prefetched.remove(index);
       PlaybackResult? resolved =
@@ -1683,8 +1688,15 @@ class _PlayerScreenState extends State<PlayerScreen>
               ep.id,
               definition: _quality == '480p' ? '480p' : '720p',
             );
-            if (web.playback.streams.isNotEmpty) resolved = web;
+            if (_disposed || epoch != _openEpoch) return;
+            if (web.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
+              resolved = web;
+            }
           } catch (e) {
+            if (_disposed || epoch != _openEpoch) return;
+            if (e is AquaException && e.code == AquaCode.sourceBlocked) {
+              rethrow;
+            }
             if (e is AquaException && e.code == AquaCode.webLoginRequired) {
               webLoginError = e;
             }
@@ -1698,8 +1710,16 @@ class _PlayerScreenState extends State<PlayerScreen>
           }
           if (resolved == null) {
             try {
-              resolved = await api.resolvePlayback(ep.id);
+              final legacy = await api.resolvePlayback(ep.id);
+              if (_disposed || epoch != _openEpoch) return;
+              if (legacy.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
+                resolved = legacy;
+              }
             } catch (e) {
+              if (_disposed || epoch != _openEpoch) return;
+              if (e is AquaException && e.code == AquaCode.sourceBlocked) {
+                rethrow;
+              }
               if (e is AquaException) lastResolveError = e;
               ErrorLog.instance.record('播放',
                   '旧接口回落失败${attempt > 1 ? '（自动重试）' : ''}: $e');
@@ -1724,9 +1744,9 @@ class _PlayerScreenState extends State<PlayerScreen>
             message: '没有可用播放流',
             retryable: false);
       }
-      // bytevc2 本地转码（D）：全 bytevc2 + 密钥可用时转 H.264 mp4。
-      // 失败返回 null，保留原模型让 _openBlocker 给出明确失败文案。
-      final transcoded = await _tryTranscodeBytevc2(api, pb, ep);
+      final transcoded = await _tryTranscodeBytevc2(
+        api, pb, ep, quality, showProgress: true,
+      );
       if (_disposed || epoch != _openEpoch) return;
       if (transcoded != null) pb = transcoded;
       final stream = _selectStream(pb.playback, quality);
@@ -1735,7 +1755,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _definitions = _definitionLabels(pb.playback);
         _selectedDefinition = _definitionLabel(stream);
         _loadingStream = false;
-        _index = index;
+        _preparingMessage = null;
       });
       await _playStream(stream, effectiveStart);
       if (_disposed || epoch != _openEpoch) return;
@@ -1750,6 +1770,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _autoRetryTimer?.cancel();
       _applyOrientation();
       await _maybeFitWindow(stream, ep);
+      if (_disposed || epoch != _openEpoch) return;
       _updateSmtcMetadata();
       _syncVideoMedia();
       _recordHistory(finished: false);
@@ -1788,8 +1809,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (e is! AquaException) return;
     if (e.code != AquaCode.playbackUnavailable) return;
     if (_autoRetryCount >= 2) return;
+    final epoch = _openEpoch;
     _autoRetryTimer = Timer(const Duration(milliseconds: 1200), () {
-      if (!mounted || _disposed || _loadError == null) return;
+      if (!mounted || _disposed || epoch != _openEpoch || _loadError == null) {
+        return;
+      }
       _autoRetryCount++;
       ErrorLog.instance.record(
         '播放',
@@ -1804,7 +1828,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 先剔除开源内核解不了的编码（bytevc2）：同一档位混编码时优先可播的；
   /// 全部不可播时保留原列表，让开播拦截给出明确文案而不是误报「没有流」。
   VideoStream _selectStream(Playback pb, String quality) {
-    final all = pb.streams.where((s) => s.url.isNotEmpty).toList();
+    final all = pb.streams.where((s) => s.url.trim().isNotEmpty).toList();
     if (all.isEmpty) {
       throw AquaException(
           code: AquaCode.contentUnavailable,
@@ -1844,11 +1868,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   List<String> _definitionLabels(Playback pb) {
-    final set = <String>{};
-    for (final s in pb.streams) {
-      if (s.url.isEmpty) continue;
-      set.add(_definitionLabel(s));
-    }
+    final available = pb.streams.where((s) => s.url.trim().isNotEmpty);
+    final playable = available.where((s) => !isUnsupportedStreamCodec(s.codec));
+    final set = (playable.isEmpty ? available : playable)
+        .map(_definitionLabel)
+        .toSet();
     return set.toList();
   }
 
@@ -1938,7 +1962,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           // 实际写入引擎的速率：换集后核对「倍速是否继承」的直接证据。
           ' · rate=${_trimSpeed(_effectiveRate)}x',
     );
+    final playEpoch = _playEpoch;
     await _prepareLavf();
+    if (_disposed || playEpoch != _playEpoch) return;
     // DASH 双轨（官网 play-info 通道）：视频与音轨是两个独立加密流，
     // 外挂音轨必须在 open 前设置（与 source_player_screen 的做法一致）。
     // audio-files 是 mpv 的路径列表（OPT_PATHLIST）：parse_str_list 按平台
@@ -1958,11 +1984,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 换集/换线沿用当前生效速率：锁定 2 倍速时不能悄悄回到用户档位。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
+    _startBufferMonitor();
+    _bufferMonitor.onOpen();
     await _engine.open(Media(stream.url), play: true);
+    if (_disposed || playEpoch != _playEpoch) return;
     // open 后补一次，防个别内核 load 时重置 speed（幂等，不影响续播顺序）。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
     await _seekResume(startAt);
-    if (!mounted || _disposed || epoch != _openEpoch) return;
+    if (_disposed || playEpoch != _playEpoch) return;
     setState(() => _prepared = true);
     unawaited(_maybeShowPlayerGuide());
     // 加载超时兜底：75s 内既无时长也无播放进度 → 停流 + 错误面板（可重试），
@@ -2031,7 +2062,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     final host = Uri.tryParse(url)?.host ?? '';
     ErrorLog.instance
         .record('播放', '换线打开 startAt=${startAt.inSeconds}s · host=$host');
+    final playEpoch = _playEpoch;
     await _prepareLavf();
+    if (_disposed || playEpoch != _playEpoch) return;
     // 换线沿用同一播放模型的音轨（DASH 双轨时不能丢）；audioUrl 为空时清
     // 残留——理由同 _playStream（空串=空路径条目、残留=错密钥解码风暴，
     // 编码与清空机制见 mpv_list_encoding.dart）。
@@ -2042,11 +2075,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 换集/换线沿用当前生效速率：锁定 2 倍速时不能悄悄回到用户档位。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
     await _engine.open(Media(url), play: true);
+    if (_disposed || playEpoch != _playEpoch) return;
     // open 后补一次，防个别内核 load 时重置 speed（幂等，不影响续播顺序）。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
     await _seekResume(startAt);
-    if (!mounted || _disposed) return;
+    if (_disposed || playEpoch != _playEpoch) return;
     setState(() => _prepared = true);
     unawaited(_maybeShowPlayerGuide());
     // 与 _playStream 同一套续播保护：换线后位置回退不得覆盖断点
@@ -2236,7 +2272,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 起播 / 换线 / 切清晰度的续播 seek：武装保护后再 seek。
   Future<void> _seekResume(Duration startAt) async {
-    final epoch = _openEpoch;
+    final epoch = _playEpoch;
     _armResume(startAt);
     _bufferMonitor.onSeek();
     if (startAt <= Duration.zero) return;
@@ -2248,8 +2284,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       position: _engine.stream.position,
       timeout: const Duration(seconds: 2),
     );
-    // 等待期间用户可能切集/换线：旧等待者不能再 seek 旧位置。
-    if (!mounted || _disposed || epoch != _openEpoch) return;
+    // 等待期间用户可能切集或切清晰度。
+    if (_disposed || epoch != _playEpoch) return;
     await _engine.seek(startAt);
   }
 
@@ -2267,7 +2303,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 播放位置事件：UI、SMTC、换线取消、历史节流、片尾跳过统一入口。
   void _onPosition(Duration position) {
-    if (!mounted) return;
+    if (!mounted || _disposed || _loadingStream) return;
     // 真在播放（≥3s）→ 加载超时兜底解除。
     if (position > const Duration(seconds: 3)) _loadWatchdog?.cancel();
 
@@ -2356,93 +2392,76 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 两类都是「同一集所有候选共用同一属性，换线必败」，裸开只会让 mpv 在
   /// ~2 秒后报 unknown 再走 6 轮白等。raw 带诊断字段供面板复制。
   /// 未命中拦截的剧集返回 null，行为不变。
-  /// bytevc2 本地转码（D）：当取回的流全部是字节自研编码且密钥可用时，
-  /// 请求 Go 核心用带 bvc2 解码器的 ffmpeg 转成 H.264/AAC mp4，
-  /// 用本地文件 URL 替换所有流的 url 后返回新的 PlaybackResult。
-  /// 失败返回 null——保留原模型，由 [_openBlocker] 给出明确失败文案。
+  /// 所有可用视频流都需要 ByteVC2 解码时，转码用户选中的一个档位。
   Future<PlaybackResult?> _tryTranscodeBytevc2(
     AquaApi api,
     PlaybackResult result,
     Episode episode,
-  ) async {
-    final streams = result.playback.streams;
-    if (streams.isEmpty || !streams.every((s) => isUnsupportedStreamCodec(s.codec))) {
+    String quality, {
+    bool showProgress = false,
+  }) async {
+    final playback = result.playback;
+    final streams = playback.streams.where((s) => s.url.trim().isNotEmpty);
+    if (streams.isEmpty ||
+        streams.any((s) => !isUnsupportedStreamCodec(s.codec))) {
       return null;
     }
-    // contentKeyError 优先：密钥都没解出来时转码无意义（契约保持不变）。
-    if (result.contentKeyError != null || result.contentKey == null || result.contentKey!.key.isEmpty) {
+    final source = _selectStream(playback, quality);
+    final key = result.contentKey?.key ?? '';
+    final needsKey = playback.protected || source.protected;
+    if (needsKey && (result.contentKeyError != null || key.isEmpty)) {
       return null;
     }
-    final source = streams.firstWhere(
-      (s) => s.url.isNotEmpty,
-      orElse: () => streams.first,
+
+    final epoch = _openEpoch;
+    final cacheDir = await RelayDirs.workDir() ?? '';
+    if (_disposed || epoch != _openEpoch) return null;
+    if (showProgress) {
+      setState(() => _preparingMessage = '正在转换视频编码，首次播放可能需要约一分钟…');
+    }
+    final response = await api.transcodeBytevc2(
+      url: source.url,
+      backupUrl: source.backupUrl,
+      decKey: needsKey ? key : '',
+      episodeId: episode.id,
+      durationSec: playback.durationSeconds,
+      cacheDir: cacheDir,
     );
-    if (mounted) {
-      ErrorLog.instance.record('播放',
-          '该集是字节自研编码（bytevc2），首次播放需本机转码，约 30~60 秒，请稍候…');
-    }
-    try {
-      final r = await api.transcodeBytevc2(
-        url: source.url,
-        backupUrl: source.backupUrl,
-        decKey: result.contentKey!.key,
-        userAgent: '', // 直链通常不校验 UA；Go 下载侧有 UA 兜底
-        referer: '',
-        episodeId: episode.id,
-        durationSec: result.playback.durationSeconds,
-        // Android 没有 TMPDIR，必须给可写目录（与投屏中继同一口径）。
-        cacheDir: await RelayDirs.workDir() ?? '',
+    if (_disposed || epoch != _openEpoch) return null;
+    final fileUrl = response['fileUrl'] as String? ?? '';
+    if (fileUrl.isEmpty) {
+      throw AquaException(
+        code: AquaCode.bytevc2Failed,
+        message: '转码器没有返回可播放的文件',
+        retryable: false,
       );
-      final fileUrl = r['fileUrl'] as String? ?? '';
-      if (fileUrl.isEmpty) return null;
-      if (mounted) {
-        ErrorLog.instance.record('播放', 'bytevc2 转码完成，改用本地 mp4（cached=${r['cached']}）');
-      }
-      // 本地 mp4 已是 H.264/AAC，清掉 protected/encryption/codec 让拦截与候选计划通过。
-      final newStreams = streams
-          .map((s) => VideoStream(
-                definition: s.definition,
-                quality: s.quality,
-                codec: 'h264',
-                width: s.width,
-                height: s.height,
-                bitrate: s.bitrate,
-                size: s.size,
-                url: fileUrl,
-                backupUrl: fileUrl,
-                hls: false,
-                dash: false,
-                protected: false,
-                encryption: '',
-              ))
-          .toList();
-      final newPb = Playback(
-        episodeId: result.playback.episodeId,
-        videoId: result.playback.videoId,
-        mediaType: result.playback.mediaType,
-        durationSeconds: result.playback.durationSeconds,
-        expiresAt: result.playback.expiresAt,
+    }
+    ErrorLog.instance.record('播放',
+        'ByteVC2 转码完成，使用本地 MP4（cached=${response['cached']}）');
+    return PlaybackResult(
+      playback: Playback(
+        episodeId: playback.episodeId,
+        videoId: playback.videoId,
+        mediaType: playback.mediaType,
+        durationSeconds: playback.durationSeconds,
+        expiresAt: playback.expiresAt,
         protected: false,
-        streams: newStreams,
-        audioUrl: result.playback.audioUrl,
-      );
-      return PlaybackResult(
-        playback: newPb,
-        contentKey: result.contentKey,
-        channel: '${result.channel}+bytevc2-transcode',
-        downgradeError: result.downgradeError,
-      );
-    } on AquaException catch (e) {
-      if (mounted) {
-        ErrorLog.instance.record('播放', 'bytevc2 转码失败，回退拦截: ${errorLogText(e)}');
-      }
-      return null;
-    } catch (e) {
-      if (mounted) {
-        ErrorLog.instance.record('播放', 'bytevc2 转码异常，回退拦截: $e');
-      }
-      return null;
-    }
+        streams: [
+          VideoStream(
+            definition: source.definition,
+            quality: source.quality,
+            codec: 'h264',
+            width: source.width,
+            height: source.height,
+            url: fileUrl,
+          ),
+        ],
+        audioUrl: playback.audioUrl,
+      ),
+      contentKey: playback.audioUrl.isEmpty ? null : result.contentKey,
+      channel: '${result.channel}+bytevc2-transcode',
+      downgradeError: result.downgradeError,
+    );
   }
 
   PlaybackFailure? _openBlocker(VideoStream stream) {
@@ -2494,7 +2513,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// - 已播放超过 15 秒的晚期错误不自动换线，避免打断正常观看；
   /// - 候选耗尽后进错误面板（含诊断复制）。
   Future<void> _onPlaybackError(String error) async {
-    if (_disposed) return;
+    if (_disposed || _loadingStream) return;
     if (_errorScope.isStale(error)) {
       // 上一次尝试的残留错误（mpv 异步事件不带 loadfile 身份）：只留诊断
       // 日志，不进风暴守卫/预算/健康分，防止旧错误把新尝试打死（11-21 真机
@@ -2545,8 +2564,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (action == RecoveryAction.none) {
       // 晚期错误：不自动换线；先给 OSD 提示，若播放确实停了再给错误面板。
       _showOsd(AppIcons.errorOutline, '播放出错，可在菜单重试');
+      final epoch = _playEpoch;
       unawaited(Future<void>.delayed(const Duration(seconds: 2), () {
-        if (_disposed || !mounted) return;
+        if (_disposed || !mounted || epoch != _playEpoch) return;
         if (!_engine.state.playing &&
             _rawPlaybackError == error &&
             _playbackFailure == null) {
@@ -2603,26 +2623,21 @@ class _PlayerScreenState extends State<PlayerScreen>
         _showOsd(AppIcons.swapHoriz, '线路不可用，尝试「${candidate.label}」…');
         try {
           await _openUrl(candidate.url, _fallbackResumePos());
+          if (_disposed || epoch != _playEpoch) return;
           // 换线成功：给新线路记一次成功，把它的健康分拉回来。
           unawaited(_recordPlaybackHealth(PlaybackHealthEvent.success));
           return;
         } catch (e) {
+          if (_disposed || epoch != _playEpoch) return;
           _rawPlaybackError = '$e';
           _logBuffer.add('[error] $e');
           // 打开直接抛错：继续尝试下一条候选。
         }
       }
-      // 预算耗尽但候选未用完：转入过期重解析收尾，不再继续硬切。
-      if (_recoveryBudget.exhausted && _candidates.isNotEmpty && mounted) {
-        unawaited(_finalizeFailure());
-        return;
-      }
-      if (mounted) {
-        setState(() =>
-            _playbackFailure = classifyPlaybackFailure(_rawPlaybackError));
-      }
+      // 所有候选都直接打开失败，或换线预算用完，走一次统一的重解析收尾。
+      await _finalizeFailure();
     } finally {
-      _fallbackInFlight = false;
+      if (epoch == _playEpoch) _fallbackInFlight = false;
     }
   }
 
@@ -2649,7 +2664,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         setState(() => _playbackFailure = failure);
       }
     } finally {
-      _reResolving = false;
+      if (epoch == _openEpoch) _reResolving = false;
     }
   }
 
@@ -2669,14 +2684,21 @@ class _PlayerScreenState extends State<PlayerScreen>
           ep.id,
           definition: _quality == '480p' ? '480p' : '720p',
         );
-        if (!pb.playback.streams.isNotEmpty) {
+        if (!pb.playback.streams.any((s) => s.url.trim().isNotEmpty)) {
           pb = await api.resolvePlayback(ep.id);
         }
       } on AquaException catch (e) {
-        if (e.code == AquaCode.webLoginRequired) rethrow;
+        if (e.code == AquaCode.webLoginRequired ||
+            e.code == AquaCode.sourceBlocked) {
+          rethrow;
+        }
+        if (_disposed || epoch != _openEpoch) return false;
         pb = await api.resolvePlayback(ep.id);
       }
-      if (_disposed || !mounted || epoch != _openEpoch) return false;
+      if (_disposed || epoch != _openEpoch) return false;
+      final converted = await _tryTranscodeBytevc2(api, pb, ep, quality);
+      if (_disposed || epoch != _openEpoch) return false;
+      pb = converted ?? pb;
       final stream = _selectStream(pb.playback, quality);
       setState(() {
         _playback = pb;
@@ -2687,6 +2709,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await _playStream(stream, _fallbackResumePos());
       return true;
     } catch (e) {
+      if (_disposed || epoch != _openEpoch) return false;
       // `_rawPlaybackError` 是失败分类的输入，保持不带诊断附注的原文。
       _rawPlaybackError = '$e';
       _logBuffer.add('[error] ${errorLogText(e)}');
@@ -2942,7 +2965,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _fallbackInFlight = false;
     _candidates = const [];
     _triedUrls.clear();
-    _playEpoch++;
+    final playEpoch = ++_playEpoch;
     _attemptStart = startAt;
     _durationLogged = false;
     _logBuffer.clear();
@@ -2954,16 +2977,22 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (entry.keyHex.isNotEmpty) 'decryption_key=${entry.keyHex}',
     ].join(',');
     await _engine.setProperty('demuxer-lavf-o', lavf);
+    if (_disposed || playEpoch != _playEpoch) return;
     // 本地文件没有外挂音轨：清掉上一集可能残留的 audio-files，否则 mpv 会
     // 把残留 URL 当本集外挂音轨去打开（机制与理由同 _playStream）。
     await _engine.command(mpvClearPathListCommand('audio-files'));
     // 换集/换线沿用当前生效速率：锁定 2 倍速时不能悄悄回到用户档位。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
+    _startBufferMonitor();
+    _bufferMonitor.onOpen();
     await _engine.open(Media(entry.filePath), play: true);
+    if (_disposed || playEpoch != _playEpoch) return;
     // open 后补一次，防个别内核 load 时重置 speed（幂等，不影响续播顺序）。
     await _engine.setRate(_effectiveRate);
+    if (_disposed || playEpoch != _playEpoch) return;
     await _seekResume(startAt);
-    if (_disposed) return;
+    if (_disposed || playEpoch != _playEpoch) return;
     setState(() => _prepared = true);
     unawaited(_maybeShowPlayerGuide());
     _historyThrottle.reset(
@@ -2980,11 +3009,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     _cancelQualityUpgradeProbe();
     final pb = _playback;
     if (pb == null) return;
-    final stream = pb.playback.streams.firstWhere(
-      (s) => s.url.isNotEmpty && _definitionLabel(s) == label,
-      orElse: () => pb.playback.streams.first,
-    );
+    final stream = _selectStream(pb.playback, label);
     final resumeAt = _position;
+    final epoch = _openEpoch;
     _reResolved = false;
     setState(() {
       _selectedDefinition = label;
@@ -2996,7 +3023,14 @@ class _PlayerScreenState extends State<PlayerScreen>
           .history
           .setPlaybackPrefs(seriesId: widget.series.id, quality: label);
     } catch (_) {}
-    await _playStream(stream, resumeAt);
+    if (_disposed || epoch != _openEpoch || _selectedDefinition != label) return;
+    try {
+      await _playStream(stream, resumeAt);
+    } catch (e) {
+      if (!_disposed && epoch == _openEpoch && _selectedDefinition == label) {
+        await _onPlaybackError('$e');
+      }
+    }
   }
 
   /// 换线/重解析重开位置：取已播位置与断点的较大者；已知时长时钳到终点前
@@ -3023,7 +3057,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _onEnded() {
-    if (_episodeEnded || _disposed) return;
+    if (_episodeEnded || _disposed || _loadingStream) return;
     // 异常 EOF 防误判（用户实测：长时间加载不出来 → broken stream 也发
     // completed → 被当正常播完 → 历史误标「已看完」+ 连跳集数）。
     // 三重独立证据见 trustPlaybackCompletion：位置真实到达终点 + 时长真值
@@ -5152,7 +5186,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                     child: _DelayedProgressBar(),
                   ),
                   AppGap.v(AppGapSize.s8),
-                  const Text('正在解析播放地址…',
+                  Text(_preparingMessage ?? '正在解析播放地址…',
                       style: PlayerOverlayTokens.styleTertiaryCaption),
                 ],
               ),

@@ -125,8 +125,11 @@ def main() -> None:
     zip_path = REPO / "build" / f"aquan-windows-x64-{args.version}.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in RELEASE.rglob("*"):
-            if f.is_file():
-                zf.write(f, f.relative_to(RELEASE))
+            relative = f.relative_to(RELEASE)
+            if f.is_file() and relative.as_posix() not in {
+                "error_log.txt", "aquan_core.h",
+            }:
+                zf.write(f, relative)
     digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
     (REPO / "build" / (zip_path.stem + ".sha256")).write_text(
         f"{digest}  {zip_path.name}\n", encoding="utf-8")

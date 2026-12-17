@@ -180,8 +180,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         old.stroke != widget.stroke) {
       _textStyle = _buildTextStyle();
       _strokeStyle = _buildStrokeStyle();
-      _DanmakuPainter.invalidateStyleCache();
-      // 位图里连描边一起烘死了：样式一变必须整表作废。
+      // 样式变化后重新排版，并用新样式烘制位图。
       _glyphs.invalidate();
     }
     if (old.resetEpoch != widget.resetEpoch) {
@@ -425,7 +424,6 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
                   _clock,
                   DanmakuEmojiRegistry.instance.changed,
                 ]),
-                emojiGeneration: DanmakuEmojiRegistry.instance.changed.value,
                 textStyle: _textStyle,
                 strokeStyle: _strokeStyle,
                 rows: visibleRows,
@@ -740,7 +738,6 @@ class _DanmakuPainter extends CustomPainter {
     required this.frame,
     required this.clock,
     required Listenable repaint,
-    required this.emojiGeneration,
     required this.textStyle,
     required this.strokeStyle,
     required this.rows,
@@ -755,8 +752,6 @@ class _DanmakuPainter extends CustomPainter {
   /// 弹幕时钟：painter 直接订阅它，每帧只重绘，不重建 widget。
   final ValueListenable<Duration> clock;
 
-  /// 表情图片就绪代数：变化时重建富文本/排版/位图缓存。
-  final int emojiGeneration;
   final TextStyle textStyle;
 
   /// 描边样式（可为 null = 关闭描边）。
@@ -774,27 +769,14 @@ class _DanmakuPainter extends CustomPainter {
   /// 烘位图用的设备像素比（清晰度靠它）。
   final double pixelRatio;
 
-  static final Map<String, TextPainter> _painters = <String, TextPainter>{};
-  static final Map<String, TextPainter> _strokePainters =
-      <String, TextPainter>{};
-  static final Map<String, DanmakuRichText> _rich =
-      <String, DanmakuRichText>{};
-  static int _richGeneration = -1;
-  static int? _styleHash;
-
-  static final Paint _stickerPaint = Paint()..filterQuality = FilterQuality.low;
-
-  /// 文本排版缓存上限：超限按插入顺序淘汰最早 25%，**不再整表清空**。
-  /// 旧实现 `if (length > 300) clear()` 会让密集段反复全量重新 layout。
-  static const int _painterCacheMax = 1200;
-
-  /// 样式变化时由 State 调用：旧样式的排版结果必须作废。
-  static void invalidateStyleCache() {
-    _painters.clear();
-    _strokePainters.clear();
-    _rich.clear();
-    _styleHash = null;
-  }
+  late final Paint _stickerPaint = Paint()
+    ..filterQuality = FilterQuality.low
+    ..color = Color.from(
+      alpha: textStyle.color?.a ?? 1,
+      red: 1,
+      green: 1,
+      blue: 1,
+    );
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -816,23 +798,7 @@ class _DanmakuPainter extends CustomPainter {
         danmakuWindow(frame.starts, posMs, scrollMs);
     if (window.start >= window.end) return;
 
-    // strokeStyle 里的 Paint 不参与 TextStyle 的相等比较，样式哈希只看填充样式
-    // 就够：描边开关/字号变化时 State 已调用 invalidateStyleCache()。
-    final int styleHash = textStyle.hashCode;
-    if (_styleHash != styleHash) {
-      _painters.clear();
-      _strokePainters.clear();
-      _rich.clear();
-      _styleHash = styleHash;
-    }
-    if (_richGeneration != emojiGeneration) {
-      // 表情图片首次就绪：旧的「文字降级」排版与位图必须整体作废。
-      _richGeneration = emojiGeneration;
-      _rich.clear();
-      _painters.clear();
-      _strokePainters.clear();
-      glyphs.invalidate();
-    }
+    glyphs.useEmojiGeneration(DanmakuEmojiRegistry.instance.changed.value);
 
     // 只在本层显示区内绘制（显示区高度 = 有效行数 × 行高 + 顶部留白），
     // 不裁剪会让描边与文字在整屏 overdraw。
@@ -853,10 +819,10 @@ class _DanmakuPainter extends CustomPainter {
       final DanmakuRenderItem item = items[i];
       final double deltaMs = posUs / 1000.0 - item.progressMs;
       if (deltaMs < 0 || deltaMs > scrollMs) continue;
-      final DanmakuRichText rich = _richFor(item.text);
-      final TextPainter painter = _painterFor(item.text, rich);
+      final paragraph = glyphs.paragraphFor(item.text, textStyle, strokeStyle);
+      final painter = paragraph.text;
       if (painter.width <= 0) continue;
-      final TextPainter? strokePainter = _strokePainterFor(item.text, rich);
+      final strokePainter = paragraph.stroke;
       // 占轨时长按「这条弹幕完全进入画面」所需时间算（宽度占比）+ 两字间距：
       // 短句几乎不占轨，长句才占。固定间隔（旧实现 900ms / 更早的 2000ms）
       // 会让密集段大量弹幕分不到轨道而被丢弃——表现为「弹幕只有一点点」。
@@ -896,21 +862,13 @@ class _DanmakuPainter extends CustomPainter {
         strokePainter?.paint(canvas, Offset(x, y));
         painter.paint(canvas, Offset(x, y));
       }
-      if (rich.hasEmoji) {
-        final double boxW = textStyle.fontSize! * 1.3;
-        final double boxH = textStyle.fontSize! * 1.1;
-        final double top = y + (trackHeight - boxH) / 2;
-        final DanmakuEmojiRegistry registry = DanmakuEmojiRegistry.instance;
-        for (var k = 0; k < rich.stickers.length; k++) {
-          final ui.Image? img = registry.imageFor(rich.stickers[k].canonical);
-          if (img == null) continue;
-          canvas.drawImageRect(
-            img,
-            Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
-            Rect.fromLTWH(x + rich.offsets[k], top, boxW, boxH),
-            _stickerPaint,
-          );
-        }
+      for (final placement in paragraph.stickers) {
+        canvas.drawImageRect(
+          placement.sticker.image,
+          placement.sticker.source,
+          placement.rect.shift(Offset(x, y)),
+          _stickerPaint,
+        );
       }
     }
     canvas.restore();
@@ -921,96 +879,8 @@ class _DanmakuPainter extends CustomPainter {
 
   double get _trackHeight => textStyle.fontSize! * 1.6;
 
-  TextPainter _painterFor(String text, DanmakuRichText rich) {
-    // 缓存键只用原文：样式变化由 _styleHash 统一作废。
-    final TextPainter? cached = _painters[text];
-    if (cached != null) return cached;
-    final TextPainter tp = TextPainter(
-      text: _spanFor(rich, textStyle),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    if (_painters.length >= _painterCacheMax) {
-      final int drop = (_painterCacheMax ~/ 4) + 1;
-      final List<String> victims =
-          _painters.keys.take(drop).toList(growable: false);
-      for (final String key in victims) {
-        _painters.remove(key);
-      }
-    }
-    _painters[text] = tp;
-    return tp;
-  }
-
-  /// 描边段落（与填充段落同文本/字号，仅 foreground 是 stroke Paint）。
-  TextPainter? _strokePainterFor(String text, DanmakuRichText rich) {
-    final TextStyle? style = strokeStyle;
-    if (style == null) return null;
-    final TextPainter? cached = _strokePainters[text];
-    if (cached != null) return cached;
-    final TextPainter tp = TextPainter(
-      text: _spanFor(rich, style),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    if (_strokePainters.length >= _painterCacheMax) {
-      final int drop = (_painterCacheMax ~/ 4) + 1;
-      final List<String> victims =
-          _strokePainters.keys.take(drop).toList(growable: false);
-      for (final String key in victims) {
-        _strokePainters.remove(key);
-      }
-    }
-    _strokePainters[text] = tp;
-    return tp;
-  }
-
-  /// 无表情时保持单 TextSpan，行为与改造前逐字一致。
-  TextSpan _spanFor(DanmakuRichText rich, TextStyle style) {
-    if (!rich.hasEmoji) return TextSpan(text: rich.displayText, style: style);
-    final double fontSize = textStyle.fontSize!;
-    final double spacing = fontSize * 1.3 - fontSize;
-    return TextSpan(
-      children: <InlineSpan>[
-        for (final Object seg in rich.segments)
-          if (seg is DanmakuTextSegment)
-            TextSpan(text: seg.text, style: style)
-          else
-            TextSpan(text: '\u3000', style: style.copyWith(letterSpacing: spacing)),
-      ],
-    );
-  }
-
-  DanmakuRichText _richFor(String text) {
-    final DanmakuRichText? cached = _rich[text];
-    if (cached != null) return cached;
-    final DanmakuRichText built = buildDanmakuRichText(
-      text,
-      emojiBoxWidth: textStyle.fontSize! * 1.3,
-      measureText: _measureText,
-    );
-    if (_rich.length >= _painterCacheMax) {
-      final int drop = (_painterCacheMax ~/ 4) + 1;
-      for (final String key in _rich.keys.take(drop).toList(growable: false)) {
-        _rich.remove(key);
-      }
-    }
-    _rich[text] = built;
-    return built;
-  }
-
-  double _measureText(String text) {
-    if (text.isEmpty) return 0;
-    final TextPainter? cached = _painters[text];
-    if (cached != null) return cached.width;
-    final TextPainter tp = TextPainter(
-      text: TextSpan(text: text, style: textStyle),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    return tp.width;
-  }
-
   @override
   bool shouldRepaint(_DanmakuPainter oldDelegate) =>
-      oldDelegate.emojiGeneration != emojiGeneration ||
       !identical(oldDelegate.frame, frame) ||
       oldDelegate.textStyle != textStyle ||
       oldDelegate.strokeStyle != strokeStyle ||
@@ -1086,6 +956,38 @@ class DanmakuGlyphStore {
   double pixelRatio = 1.0;
 
   final Map<String, DanmakuGlyph> _glyphs = <String, DanmakuGlyph>{};
+  final Map<String, DanmakuParagraph> _paragraphs = {};
+  static const int _paragraphCacheMax = 1200;
+  int? _emojiGeneration;
+
+  void useEmojiGeneration(int generation) {
+    if (_emojiGeneration == generation) return;
+    _emojiGeneration = generation;
+    invalidate();
+  }
+
+  DanmakuParagraph paragraphFor(
+    String text,
+    TextStyle style,
+    TextStyle? strokeStyle,
+  ) {
+    final cached = _paragraphs[text];
+    if (cached != null) return cached;
+    if (_paragraphs.length >= _paragraphCacheMax) {
+      final oldest = _paragraphs.keys
+          .take(_paragraphCacheMax ~/ 4)
+          .toList(growable: false);
+      for (final key in oldest) {
+        _paragraphs.remove(key)?.dispose();
+      }
+    }
+    return _paragraphs[text] = layoutDanmakuParagraph(
+      text,
+      style: style,
+      strokeStyle: strokeStyle,
+    );
+  }
+
   int _pixels = 0;
   int _builds = 0;
   bool _disabled = false;
@@ -1197,6 +1099,10 @@ class DanmakuGlyphStore {
 
   /// 样式或 DPR 变化：整表作废并释放纹理。
   void invalidate() {
+    for (final paragraph in _paragraphs.values) {
+      paragraph.dispose();
+    }
+    _paragraphs.clear();
     for (final DanmakuGlyph glyph in _glyphs.values) {
       glyph.dispose();
     }

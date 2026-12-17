@@ -1,7 +1,17 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart'
+    show
+        InlineSpan,
+        PlaceholderDimensions,
+        SizedBox,
+        TextPainter,
+        TextSpan,
+        TextStyle,
+        WidgetSpan;
 
 import 'danmaku_emoji_catalog.dart';
 
@@ -15,7 +25,7 @@ class DanmakuEmojiRegistry {
 
   static final DanmakuEmojiRegistry instance = DanmakuEmojiRegistry._();
 
-  final Map<String, ui.Image> _images = <String, ui.Image>{};
+  final Map<String, DanmakuStickerImage> _images = {};
   final Set<String> _missing = <String>{};
   final Set<String> _inflight = <String>{};
   bool _loading = false;
@@ -36,7 +46,7 @@ class DanmakuEmojiRegistry {
   bool isKnown(String tag) => kDanmakuEmojiAssets.containsKey(canonicalOf(tag));
 
   /// 绘制期同步取图；未加载 / 解码失败返回 null，调用方按文字降级。
-  ui.Image? imageFor(String tag) => _images[canonicalOf(tag)];
+  DanmakuStickerImage? imageFor(String tag) => _images[canonicalOf(tag)];
 
   /// 启动预加载全部内置表情（小尺寸解码，约 2MB 显存）。
   /// 幂等；失败项静默跳过，绝不阻塞启动。
@@ -79,15 +89,20 @@ class DanmakuEmojiRegistry {
       return;
     }
     try {
-      final ByteData data =
-          await rootBundle.load('assets/danmaku_emoji/$asset');
+      final ByteData data = await rootBundle.load(
+        'assets/danmaku_emoji/$asset',
+      );
       final ui.Codec codec = await ui.instantiateImageCodec(
-        data.buffer.asUint8List(),
+        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
         targetWidth: 40,
       );
-      final ui.Image image = (await codec.getNextFrame()).image;
-      codec.dispose();
-      _images[canonical] = image;
+      final ui.Image image;
+      try {
+        image = (await codec.getNextFrame()).image;
+      } finally {
+        codec.dispose();
+      }
+      _images[canonical] = await DanmakuStickerImage.fromImage(image);
     } catch (_) {
       // 资源缺失 / 解码失败：该短码永久退化为文字，不影响其它表情。
       _missing.add(canonical);
@@ -97,81 +112,136 @@ class DanmakuEmojiRegistry {
   }
 }
 
-/// 弹幕文本段：普通文字。
-class DanmakuTextSegment {
-  const DanmakuTextSegment(this.text);
-  final String text;
-}
+/// 表情的可见区域在解码阶段计算，滚动期间直接取用。
+class DanmakuStickerImage {
+  const DanmakuStickerImage(this.image, this.source);
 
-/// 弹幕文本段：已识别的表情短码（[canonical] 为别名解析后的官方短码）。
-class DanmakuStickerSegment {
-  const DanmakuStickerSegment(this.tag, this.canonical);
-  final String tag;
-  final String canonical;
-}
+  final ui.Image image;
+  final ui.Rect source;
 
-/// 一次性排版结果：展示文本（表情位是全角空格）+ 段 + 表情 x 偏移。
-class DanmakuRichText {
-  const DanmakuRichText({
-    required this.displayText,
-    required this.segments,
-    required this.offsets,
-    required this.stickers,
-    required this.hasEmoji,
-  });
-
-  final String displayText;
-  final List<Object> segments;
-  final List<double> offsets;
-  final List<DanmakuStickerSegment> stickers;
-  final bool hasEmoji;
-}
-
-final RegExp _kTagPattern = RegExp(r'\[[^\[\]]{1,8}\]');
-
-/// 把弹幕文本切成普通段与表情段；未收录短码原样保留为文字。
-///
-/// [measureText] 由 painter 提供（按当前 TextPainter 缓存测宽），只调用一次。
-DanmakuRichText buildDanmakuRichText(
-  String text, {
-  required double emojiBoxWidth,
-  required double Function(String) measureText,
-}) {
-  final DanmakuEmojiRegistry registry = DanmakuEmojiRegistry.instance;
-  final List<Object> segments = <Object>[];
-  final List<double> offsets = <double>[];
-  final List<DanmakuStickerSegment> stickers = <DanmakuStickerSegment>[];
-  final StringBuffer display = StringBuffer();
-  double cursor = 0;
-  int last = 0;
-  for (final Match match in _kTagPattern.allMatches(text)) {
-    final String tag = match.group(0)!;
-    if (!registry.isKnown(tag)) continue;
-    final String before = text.substring(last, match.start);
-    if (before.isNotEmpty) {
-      segments.add(DanmakuTextSegment(before));
-      display.write(before);
-      cursor += measureText(before);
+  static Future<DanmakuStickerImage> fromImage(ui.Image image) async {
+    final width = image.width;
+    final height = image.height;
+    final full = ui.Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble());
+    try {
+      final rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (rgba == null) return DanmakuStickerImage(image, full);
+      var left = width;
+      var top = height;
+      var right = 0;
+      var bottom = 0;
+      for (var y = 0; y < height; y++) {
+        for (var x = 0; x < width; x++) {
+          if (rgba.getUint8((y * width + x) * 4 + 3) < 16) continue;
+          left = math.min(left, x);
+          top = math.min(top, y);
+          right = math.max(right, x + 1);
+          bottom = math.max(bottom, y + 1);
+        }
+      }
+      if (left >= right || top >= bottom) {
+        return DanmakuStickerImage(image, full);
+      }
+      // 多留一个源像素，保留图案边缘的半透明抗锯齿。
+      final source = ui.Rect.fromLTRB(
+        math.max(0, left - 1).toDouble(),
+        math.max(0, top - 1).toDouble(),
+        math.min(width, right + 1).toDouble(),
+        math.min(height, bottom + 1).toDouble(),
+      );
+      return DanmakuStickerImage(image, source);
+    } catch (_) {
+      // 平台读不出像素时仍可用原图排版。
+      return DanmakuStickerImage(image, full);
     }
-    final DanmakuStickerSegment sticker =
-        DanmakuStickerSegment(tag, registry.canonicalOf(tag));
-    segments.add(sticker);
-    stickers.add(sticker);
-    display.write('\u3000');
-    offsets.add(cursor);
-    cursor += emojiBoxWidth;
+  }
+}
+
+typedef DanmakuStickerPlacement = ({DanmakuStickerImage sticker, ui.Rect rect});
+
+class DanmakuParagraph {
+  const DanmakuParagraph(this.text, this.stroke, this.stickers);
+
+  final TextPainter text;
+  final TextPainter? stroke;
+  final List<DanmakuStickerPlacement> stickers;
+
+  void dispose() {
+    text.dispose();
+    stroke?.dispose();
+  }
+}
+
+final RegExp _tagPattern = RegExp(r'\[[^\[\]\r\n]{1,8}\]');
+const _stickerPlaceholder = WidgetSpan(
+  alignment: ui.PlaceholderAlignment.middle,
+  child: SizedBox.shrink(),
+);
+
+/// 表情占位与文字由同一段落确定位置。原图未就绪时保留短码文字。
+DanmakuParagraph layoutDanmakuParagraph(
+  String text, {
+  required TextStyle style,
+  TextStyle? strokeStyle,
+  DanmakuStickerImage? Function(String tag)? stickerFor,
+}) {
+  final lookup = stickerFor ?? DanmakuEmojiRegistry.instance.imageFor;
+  final textSize = style.fontSize!;
+  final spans = <InlineSpan>[];
+  final dimensions = <PlaceholderDimensions>[];
+  final images = <({DanmakuStickerImage sticker, ui.Size size})>[];
+  var last = 0;
+  for (final match in _tagPattern.allMatches(text)) {
+    final sticker = lookup(match.group(0)!);
+    if (sticker == null) continue;
+    if (match.start > last) {
+      spans.add(TextSpan(text: text.substring(last, match.start)));
+    }
+    final source = sticker.source;
+    final scale = math.min(
+      textSize * 1.12 / source.height,
+      textSize * 1.42 / source.width,
+    );
+    final size = ui.Size(source.width * scale, source.height * scale);
+    images.add((sticker: sticker, size: size));
+    spans.add(_stickerPlaceholder);
+    dimensions.add(
+      PlaceholderDimensions(
+        // 使用文字行中线，但图片不参与计算行高。
+        size: ui.Size(size.width + textSize * 0.12, 1),
+        alignment: ui.PlaceholderAlignment.middle,
+      ),
+    );
     last = match.end;
   }
-  final String tail = text.substring(last);
-  if (tail.isNotEmpty) {
-    segments.add(DanmakuTextSegment(tail));
-    display.write(tail);
+  if (last < text.length) spans.add(TextSpan(text: text.substring(last)));
+
+  TextPainter layout(TextStyle textStyle) {
+    return TextPainter(
+        text: images.isEmpty
+            ? TextSpan(text: text, style: textStyle)
+            : TextSpan(children: spans, style: textStyle),
+        textDirection: ui.TextDirection.ltr,
+      )
+      ..setPlaceholderDimensions(dimensions)
+      ..layout();
   }
-  return DanmakuRichText(
-    displayText: display.toString(),
-    segments: segments,
-    offsets: offsets,
-    stickers: stickers,
-    hasEmoji: offsets.isNotEmpty,
+
+  final painter = layout(style);
+  final boxes = painter.inlinePlaceholderBoxes ?? const <ui.TextBox>[];
+  return DanmakuParagraph(
+    painter,
+    strokeStyle == null ? null : layout(strokeStyle),
+    [
+      for (final (index, box) in boxes.indexed)
+        (
+          sticker: images[index].sticker,
+          rect: ui.Rect.fromCenter(
+            center: box.toRect().center,
+            width: images[index].size.width,
+            height: images[index].size.height,
+          ),
+        ),
+    ],
   );
 }

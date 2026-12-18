@@ -152,7 +152,7 @@ void main() {
       final count = RegExp(r'_enterPip\b').allMatches(source).length;
       expect(count, 2,
           reason: '画中画入口只能出现在「更多」菜单的分支里，不得进底栏');
-      expect(source, contains("Text('画中画'"));
+      expect(source, matches(RegExp(r"Text\(\s*'画中画'")));
     });
 
     test('PiP 期间控制栏 / 弹幕层 / 浮层带 !_inPip 守卫', () {

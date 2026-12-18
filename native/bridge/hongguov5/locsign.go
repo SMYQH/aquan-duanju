@@ -33,9 +33,9 @@ type LocalSigner struct {
 	materials map[string][]byte
 	image     map[string][]byte
 	core      digestFunc
-	// token 默认空：与 openhongguo-signer 行为一致（它不做 mssdk 交换，
-	// 非播放接口也不需要令牌）。HONGGUO_LOCAL_SIGNER_SESSION=1 时改用
-	// 会话里的令牌做兜底排查。
+	// token 是 mssdk 会话令牌（medusa 字段 16；同时决定字段 24 的 tk）。
+	// 2026-12-18 实测：详情（video_detail）与弹幕（commentapi）对不带令牌
+	// 的签名返回 HTTP 200 + 空 body，必须带令牌；见 localSignerToken。
 	token string
 	ladon uint32
 }
@@ -100,12 +100,22 @@ func NewLocalSigner(dataDir string) (*LocalSigner, error) {
 		materials: materials,
 		image:     image,
 		core:      core,
+		token:     localSignerToken(session.Token),
 		ladon:     session.Ladon,
 	}
-	if os.Getenv("HONGGUO_LOCAL_SIGNER_SESSION") == "1" {
-		signer.token = session.Token
-	}
 	return signer, nil
+}
+
+// localSignerToken 决定签名是否带 mssdk 会话令牌。
+//
+// 默认带：2026-12-18 实测详情/弹幕接口对不带令牌的 medusa 签名回 200 空 body，
+// SDK 会把它映射成 ANONYMOUS_LIMITED。HONGGUO_LOCAL_SIGNER_SESSION=0 可关闭，
+// 仅用于排查（旧行为），日常不要关。
+func localSignerToken(sessionToken string) string {
+	if os.Getenv("HONGGUO_LOCAL_SIGNER_SESSION") == "0" {
+		return ""
+	}
+	return sessionToken
 }
 
 // SignURL 给一个真实请求出签名头：rawURL 是含 scheme/host/path/query 的完整

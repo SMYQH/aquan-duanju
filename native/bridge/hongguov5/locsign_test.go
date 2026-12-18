@@ -146,6 +146,24 @@ func TestSignURLRejectsBadInput(t *testing.T) {
 	}
 }
 
+// 会话令牌默认随签名下发：详情/弹幕对不带令牌的签名回 200 空 body。
+func TestLocalSignerTokenDefaultsToSession(t *testing.T) {
+	cases := []struct {
+		env  string
+		want string
+	}{
+		{"", "tok-123"},
+		{"1", "tok-123"},
+		{"0", ""},
+	}
+	for _, tc := range cases {
+		t.Setenv("HONGGUO_LOCAL_SIGNER_SESSION", tc.env)
+		if got := localSignerToken("tok-123"); got != tc.want {
+			t.Fatalf("env=%q: localSignerToken = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+}
+
 // body 必须原样参与摘要：同一 URL、不同 body 不能得到同一个签名。
 func TestSignURLDependsOnBody(t *testing.T) {
 	signer := newTestSigner(t)

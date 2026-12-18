@@ -45,23 +45,26 @@ func (s *PlaybackV5Signer) Sign(pairs [][2]string, nowMillis int64, body []byte,
 		slot = len(withTicket) - 1
 	}
 	for offset := int64(0); offset < 1024; offset++ {
-		withTicket[slot][1] = strconv.FormatInt(nowMillis+offset, 10)
+		ticket := nowMillis + offset
+		withTicket[slot][1] = strconv.FormatInt(ticket, 10)
 		query := encodeQuery(withTicket)
 		queryHash := sm3Sum([]byte(query))
-		iv := getIV(getIV(getIV(0x20230928, queryHash[:]), bodyMD5[:]), le32(ts))
-		if iv&15 != 12 {
+		// v04.10.03 的 medusa 字段 13 由请求哈希选 16 个变体之一；本包只实现其中
+		// 两个，逐毫秒步进 _rticket 直到命中支持的分支（与官方客户端一致）。
+		digest, ok := f13V5(queryHash, bodyMD5, ts)
+		if !ok {
 			continue
 		}
 		ent := Entropy{}
 		if entropy == nil {
-			ent = drawEntropy(nowMillis)
+			ent = drawEntropy(ticket)
 		} else {
 			ent = *entropy
 		}
 		headers := map[string]string{
 			"x-khronos": strconv.FormatUint(uint64(ts), 10),
 			"x-helios":  playbackV5Helios(ts, ent.HeliosRandom),
-			"x-medusa":  s.medusa(query, queryHash, bodyMD5, ts, ent),
+			"x-medusa":  s.medusa(query, queryHash, digest, ts, ticket, ent),
 		}
 		if body != nil {
 			headers["Content-Type"] = "application/json; charset=utf-8"
@@ -72,57 +75,63 @@ func (s *PlaybackV5Signer) Sign(pairs [][2]string, nowMillis int64, body []byte,
 	return "", nil, fmt.Errorf("playback V5 signing branch unavailable")
 }
 
-func playbackV5Hash(query [32]byte, body [16]byte, ts uint32) []byte {
-	const seed = uint32(0x9d4a97c2)
-	count := seed + ts
-	table := make([]uint32, len(branch0TT))
-	for i, v := range branch0TT {
-		table[i] = ror32(v, count+1)
-	}
-	pad := []byte{0xfa, 0x45, 0x61, 0xd7}
-	for i, v := range pad {
-		pad[i] = byte((uint16(v) | uint16(v)<<8) >> ((count + 2) & 7))
-	}
-	words := expandWords(concat(query[:], body[:], le32(ts), pad, []byte{0, 0, 0, 0, 0, 0, 1, 0xa0}))
-	initial := make([]uint32, len(branch0Init))
-	for i, v := range branch0Init {
-		initial[i] = ror32(v, count)
-	}
-	state := mixRounds(append([]uint32(nil), initial...), [11]uint32{96, 1, 3, 4, 0, 6, 5, 2, 0, 7, 7}, words, table, seed)
-	var result [32]byte
-	for i, v := range state {
-		binary.BigEndian.PutUint32(result[i*4:], v+initial[i])
-	}
-	for i := 0; i < 16; i++ {
-		result[i] ^= result[i+16]
-	}
-	return append(result[:16:16], le32(sumMD5(result[:16])|0x20)...)
-}
-
-func (s *PlaybackV5Signer) medusa(query string, queryHash [32]byte, bodyMD5 [16]byte, ts uint32, entropy Entropy) string {
+// medusa 组装 v04.10.03 的 x-medusa。2026-12-18 起服务端要求完整设备信封：
+// 36 字段 device block（含 f5/f16 设备令牌、f16-21 浮点内存位、进程启动时间）、
+// env 的 launch/pid/时钟子消息与计数器块；旧版 14 字段信封一律回 200+空体。
+// 结构对齐 hongguoTV-fyworld 12-03 基线 / 上游 N3urda 69f219e。
+func (s *PlaybackV5Signer) medusa(query string, queryHash [32]byte, digest [20]byte, ts uint32, nowMillis int64, entropy Entropy) string {
 	deviceID := queryValue(query, "device_id")
 	version := queryValue(query, "version_name")
-	device := concat(
-		protoSInt(1, 1), protoSInt(2, 2), protoString(3, appID), protoString(4, deviceID),
-		protoString(5, s.nonce), protoString(6, "!noperm!"), protoString(12, "Asia/Shanghai,8"),
-		protoString(13, "zh_CN"), protoString(22, queryValue(query, "os_version")), protoSInt(25, s.started),
-		protoString(30, queryValue(query, "device_type")), protoString(31, "HONOR"),
-		protoString(32, queryValue(query, "device_type")), protoString(34, "HONOR"),
-	)
-	env := concat(protoString(6, "v04.10.03.04-bugfix"), protoString(8, queryValue(query, "channel")), protoBytes(12, device), protoString(14, version))
-	digest := playbackV5Hash(queryHash, bodyMD5, ts)
+	channel := queryValue(query, "channel")
+	brand := queryValue(query, "device_brand")
+	if brand == "" {
+		brand = "HONOR"
+	}
+	deviceType := queryValue(query, "device_type")
+	osVersion := queryValue(query, "os_version")
+	// 设备令牌：上游为「A + 24 字符 process nonce」共 25 位，f5 与 f16 同值。
+	deviceToken := "A" + s.nonce
+	if len(deviceToken) > 25 {
+		deviceToken = deviceToken[:25]
+	}
 	flags := make([]byte, 8)
+	envLaunch := int64(100 + entropy.MessageRandom%21)
+	envPid := int64(10001 + entropy.Random%2000)
+	deviceInfo := concat(
+		protoSInt(1, 1), protoSInt(2, 2), protoString(3, appID), protoString(4, deviceID),
+		protoString(5, deviceToken), protoString(6, "!noperm!"),
+		protoSInt(7, -888888), protoSInt(8, -888888), protoSInt(9, 3), protoSInt(10, -888888),
+		protoString(11, "!notset!"), protoString(12, "Asia/Shanghai,8"), protoString(13, "zh_CN"), protoSInt(14, 4),
+		protoFloat(16, 0), protoFloat(17, 0), protoFloat(18, 0),
+		protoFloat(19, 0), protoFloat(20, 0), protoFloat(21, 0),
+		protoString(22, osVersion), protoSInt(23, 41), protoSInt(24, 36),
+		protoSInt(25, s.started), protoSInt(26, s.started),
+		protoSInt(27, s.started), protoSInt(28, nowMillis),
+		protoSInt(29, -1), protoString(30, deviceType), protoString(31, brand),
+		protoString(32, deviceType), protoString(33, deviceType),
+		protoString(34, brand), protoString(35, brand), protoString(36, brand), protoSInt(38, 31),
+	)
+	env := concat(
+		protoSInt(1, envLaunch), protoSInt(2, 247235599), protoSInt(3, 247235596),
+		protoSInt(5, 7), protoString(6, "v04.10.03.04-bugfix"), protoSInt(7, envPid),
+		protoString(8, channel),
+		protoBytes(12, deviceInfo),
+		protoBytes(13, concat(protoSInt(1, int64(ts)), protoSInt(2, -2), protoSInt(4, 200))),
+		protoString(14, version),
+	)
 	message := concat(
 		protoBytes(1, playbackV5Magic), protoSInt(2, 5), protoSInt(3, int64(entropy.MessageRandom)),
 		protoString(4, appID), protoString(5, deviceID), protoString(6, playbackV5License),
 		protoString(7, version), protoString(8, "v04.10.03-ml-android"), protoSInt(9, 0x040a0300),
-		protoBytes(10, flags), protoSInt(12, int64(ts)), protoBytes(13, digest), protoBytes(14, queryHash[:6]),
-		protoBytes(15, concat(protoSInt(1, 1), protoSInt(2, 1), protoSInt(3, 1), protoSInt(5, 1))),
+		protoBytes(10, flags), protoSInt(12, int64(ts)), protoBytes(13, digest[:]),
+		protoBytes(14, queryHash[:6]),
+		protoBytes(15, concat(protoSInt(1, 305), protoSInt(2, 4), protoSInt(3, 694367), protoSInt(5, 1621072674))),
+		protoString(16, deviceToken),
 		protoSInt(17, int64(ts)), protoString(20, "none"), protoSInt(21, int64(v5DeviceStatus())), protoBytes(23, env),
-		protoString(24, "{\"cmr\":16777216,\"cmr2\":16777216,\"un_h\":11,\"vpn\":0,\"kd\":0,\"dyn\":\"\",\"do\":1,\"tk\":true}"),
+		protoString(24, `{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}`),
 	)
 	hash, mask := keyHash(playbackV5SignKey, entropy.Random)
-	transformed := append(flags, xmxor(message, hash[:])...)
+	transformed := append(append([]byte{}, flags...), xmxor(message, hash[:])...)
 	for i, j := 0, len(transformed)-1; i < j; i, j = i+1, j-1 {
 		transformed[i], transformed[j] = transformed[j], transformed[i]
 	}

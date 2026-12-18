@@ -21,7 +21,7 @@ enum SeekGateEvent {
   /// 已向播放器发起一次 seek（含目标位置）。
   dispatch,
 
-  /// 一次 seek 完成。
+  /// seek 调用已返回，实际位置由播放器的 position 事件确认。
   applied,
 
   /// seek 失败（含异常与位置）。

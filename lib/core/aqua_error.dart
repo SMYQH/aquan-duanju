@@ -39,7 +39,7 @@ class AquaCode {
   static const castRelayInvalid = 'CAST_RELAY_INVALID';
   static const castRelayNoSession = 'CAST_RELAY_NO_SESSION';
   static const castRelayInternal = 'CAST_RELAY_INTERNAL';
-  /// 官网 play-info 游客墙：未登录仅前 5 集可看，后段返回 403。
+  /// 兼容旧版核心返回的登录错误码。
   static const webLoginRequired = 'WEB_LOGIN_REQUIRED';
 
   /// 红果 App 详情接口 110001：验签前短路的源站封锁，非本机问题。
@@ -70,9 +70,7 @@ class AquaException implements Exception {
   final bool retryable;
   final int retryAfterMs;
 
-  /// 只进日志的诊断附注：Go 侧在整条解析链都失败时，把被静默丢弃的中间环节
-  /// 原因（v5、旧 appchain）放在这里（11-26：此前日志里只剩 webplay 的 403，
-  /// 无从判断 v5 为什么失败）。
+  /// 只进日志的诊断附注，记录取流通道给出的失败原因。
   ///
   /// 不参与 [message] / [toString] / [friendlyText]：UI 文案、按 code 的分支、
   /// 按文案匹配的播放失败分类都不受它影响；要进日志用 [errorLogText]。
@@ -86,13 +84,7 @@ class AquaException implements Exception {
       case AquaCode.anonymousLimited:
         return '当前设备已达到匿名访问上限，可在「我的 → 设置」里重置设备';
       case AquaCode.playbackUnavailable:
-        // 取流接口对匿名请求返回空 body 时归到这里：上游原因未公开，
-        // 不再断言「设备配额用尽」，也不把重置设备说成唯一解法。
-        // 2026-11-16 实测（`cmd/diag -probe`）：换设备、换版本档位
-        // （73932/70300/65000/60100）、各种参数猜测全部同样空响应 ——
-        // 属于源站封堵，本机做什么都不会恢复，文案要说明这一点。
-        return '取流接口暂时没有返回播放地址（源站限制，非本机问题）：'
-            '已自动重试，建议稍后再试或换一部剧';
+        return '取流接口暂时没有返回播放地址，请稍后重试或换一部剧';
       case AquaCode.challengeRequired:
         return '服务端要求验证，暂时无法访问；可尝试重置设备';
       case AquaCode.deviceRejected:
@@ -114,13 +106,12 @@ class AquaException implements Exception {
       case AquaCode.cancelled:
         return '请求已取消';
       case AquaCode.authenticationRequired:
-        return '该内容需要登录才能观看';
+      case AquaCode.webLoginRequired:
+        return '该内容需要登录，请在红果 App 登录后观看';
       case AquaCode.castRelayUnavailable:
         return '加密内容投屏需要本机中继（ffmpeg），当前设备不可用';
       case AquaCode.castRelayInvalid:
         return '中继参数无效';
-      case AquaCode.webLoginRequired:
-        return '该集需登录观看：红果官网未登录仅开放前 5 集，请用红果 App 登录或观看前 5 集';
       case AquaCode.sourceBlocked:
         return '红果内容源暂时不可用（服务端限制），不是本机问题；请稍后再试或换一部剧';
       case AquaCode.castRelayNoSession:

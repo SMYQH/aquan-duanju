@@ -184,6 +184,7 @@ void VideoOutput::Render() {
     return;
   }
   try {
+    bool rendered = false;
     // H/W
     if (surface_manager_ != nullptr) {
       surface_manager_->Draw([&]() {
@@ -197,7 +198,7 @@ void VideoOutput::Render() {
             {MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
-        mpv_render_context_render(render_context_, params);
+        rendered = mpv_render_context_render(render_context_, params) >= 0;
       });
     }
     // S/W
@@ -222,11 +223,13 @@ void VideoOutput::Render() {
           {MPV_RENDER_PARAM_SW_POINTER, pixel_buffer_.get()},
           {MPV_RENDER_PARAM_INVALID, nullptr},
       };
-      mpv_render_context_render(render_context_, params);
+      rendered = mpv_render_context_render(render_context_, params) >= 0;
     }
     try {
       // Notify Flutter that a new frame is available.
-      registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id);
+      if (rendered && registrar_->texture_registrar()->MarkTextureFrameAvailable(texture_id)) {
+        ++frame_count_;
+      }
     } catch (...) {
       // Prevent any redundant exceptions if the texture is unregistered etc.
     }

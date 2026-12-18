@@ -12,6 +12,8 @@ import '../core/player/player_engine.dart';
 import '../core/player/mpv_headers.dart';
 import '../core/player/mpv_list_encoding.dart';
 import '../core/player/playback_failure_gate.dart';
+import '../core/player/buffered_seek_hold.dart';
+import '../core/player/playback_resume.dart';
 import '../core/cast/cast_controller.dart';
 import '../core/cast/cast_media_fallback.dart';
 import '../core/cast/cast_relay_probe.dart';
@@ -45,7 +47,8 @@ class ResolvedPlay {
 }
 
 typedef EpisodePlayResolver = Future<ResolvedPlay> Function(
-    UnifiedEpisode episode);
+  UnifiedEpisode episode,
+);
 
 /// 第三方源轻量播放器：mpv 直链播放（Media httpHeaders 支持 Referer/UA），
 /// 每 5 秒回写历史（sourceKey 区分来源），失败自动换线（先线路后源由上层处理）。
@@ -73,7 +76,8 @@ class SourcePlayerScreen extends StatefulWidget {
   final Future<List<DanmakuItem>> Function(UnifiedEpisode episode)? loadDanmaku;
 
   /// 发送弹幕钩子（B 站源提供；null = 不显示发送入口）。返回当前分集 URL。
-  final Future<void> Function(UnifiedEpisode episode, String msg)? onSendDanmaku;
+  final Future<void> Function(UnifiedEpisode episode, String msg)?
+  onSendDanmaku;
 
   @override
   State<SourcePlayerScreen> createState() => _SourcePlayerScreenState();
@@ -100,14 +104,11 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
   /// 是否持有 MediaProxy 引用；成对 acquire/release，最多持有 1 份。
   bool _proxyRef = false;
 
-  /// 换线/手动换线路后的续播下限：新线路从 0 起播时不得据此写历史。
-  Duration? _resumeFloor;
-
-  /// 续播下限的开始时间：6s 仍未到位就放弃保护（避免进度条永久冻结）。
-  DateTime? _resumeFloorAt;
-
-  /// 续播补救 seek 的定时器（换线后 2s 仍未到位就再 seek 一次）。
-  Timer? _resumeRetryTimer;
+  /// 换线时用播放器的实际位置确认断点。
+  final PlaybackResume _resume = PlaybackResume();
+  final _seekHold = BufferedSeekHold();
+  Duration _reportedPosition = Duration.zero;
+  Stopwatch? _startupWatch;
 
   /// 用户主动拖动进度条后允许一次历史回退写盘。
   bool _allowHistoryRewind = false;
@@ -179,11 +180,11 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
 
   /// 是否已经有可见播放进度：区分「真的打不开」与「运行期非致命错误」。
   bool get _isVisiblyPlaying => hasVisiblePlayback(
-        playingConfirmed: _playingConfirmed,
-        playing: _playing,
-        position: _position,
-        buffering: _buffering,
-      );
+    playingConfirmed: _playingConfirmed,
+    playing: _playing,
+    position: _position,
+    buffering: _buffering,
+  );
 
   @override
   void initState() {
@@ -193,8 +194,8 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     _index = widget.startIndex.clamp(0, _line.episodes.length - 1);
     _engine = MpvPlayerEngine();
     // 字幕时差按剧记忆：开播即注入（面板调整会实时覆盖）。
-    _subDelay = (_history
-                .entries
+    _subDelay =
+        (_history.entries
                 .where((h) => h.seriesId == widget.series.historyKey)
                 .firstOrNull
                 ?.subtitleDelayMs ??
@@ -205,8 +206,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       _engine.setProperty('sub-delay', '$_subDelay');
     }
     // 轨道偏好：读记忆 + 就绪事件驱动应用。
-    final histEntry = _history
-        .entries
+    final histEntry = _history.entries
         .where((h) => h.seriesId == widget.series.historyKey)
         .firstOrNull;
     _prefAudioIndex = histEntry?.audioTrackIndex;
@@ -226,9 +226,10 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       // 字幕、音轨回退等），只留痕，绝不弹失败面板、绝不换线。
       if (_isVisiblyPlaying) {
         ErrorLog.instance.record(
-            '源播放运行期错误(${_diagLabel(playback, '运行期')})',
-            message,
-            StackTrace.current);
+          '源播放运行期错误(${_diagLabel(playback, '运行期')})',
+          message,
+          StackTrace.current,
+        );
         _errorGraceTimer?.cancel();
         _errorGraceTimer = null;
         return;
@@ -241,56 +242,59 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       _errorGraceTimer = Timer(playbackErrorGrace, () {
         if (!mounted || !_isCurrentOpen(epoch)) return;
         if (_isVisiblyPlaying) return;
-        unawaited(_handleFailure(message, StackTrace.current,
+        unawaited(
+          _handleFailure(
+            message,
+            StackTrace.current,
             epoch: epoch,
             playback: playback,
             forceDirect: forceDirect,
-            stage: stage));
+            stage: stage,
+          ),
+        );
       });
     });
-    castController.onRemoteStopped = (device, position) {
-      if (!mounted) return;
-      final behavior =
-          AppScope.read(context).settings.castDisconnectBehavior;
-      if (behavior != 'resumeLocal') return;
-      if (position > Duration.zero) {
-        _engine.seek(position);
-      }
-      _engine.play();
-      setState(() {});
-    };
-    // 中断自动恢复成功（11-07-cast-auto-reconnect）：toast 一次固定文案
-    // （SnackBar 全局可见，投屏面板开与不开都显示）。
-    castController.onAutoReconnected = () {
-      if (!mounted) return;
-      if (context.mounted) {
-        showGlassToast(context, '已自动恢复投屏');
-      }
-    };
-    // 投屏连接断开（11-07-cast-reliability R1）：电视不可达（复检失败/恢复
-    // 失败）时会话静默结束，这里给用户一个明确提示（与 onAutoReconnected
-    // 同一注入模式；固定文案，原始异常只进诊断日志）。
-    castController.onSessionLost = (device) {
-      if (!mounted) return;
-      if (context.mounted) {
-        showGlassToast(context, '投屏连接已断开');
-      }
-    };
+    castController.bindPlaybackCallbacks(
+      this,
+      remoteStopped: (device, position) {
+        if (!mounted) return;
+        final behavior = AppScope.read(context).settings.castDisconnectBehavior;
+        if (behavior != 'resumeLocal') return;
+        if (position > Duration.zero) {
+          _resume.clear();
+          _engine.seek(position);
+        }
+        _engine.play();
+        setState(() {});
+      },
+      autoReconnected: () {
+        if (!mounted) return;
+        if (context.mounted) {
+          showGlassToast(context, '已自动恢复投屏');
+        }
+      },
+      sessionLost: (device) {
+        if (!mounted) return;
+        if (context.mounted) {
+          showGlassToast(context, '投屏连接已断开');
+        }
+      },
+    );
     _open();
     _historyTimer = Timer.periodic(
-        const Duration(seconds: 5), (_) => _recordHistory(finished: false));
+      const Duration(seconds: 5),
+      (_) => _recordHistory(finished: false),
+    );
   }
 
   @override
   void dispose() {
-    castController.onRemoteStopped = null;
-    castController.onAutoReconnected = null;
-    castController.onSessionLost = null;
+    castController.unbindPlaybackCallbacks(this);
+    _openEpoch++;
     _recordHistory(finished: false);
     _stopCastRelay();
     unawaited(_releaseProxy());
     _historyTimer?.cancel();
-    _resumeRetryTimer?.cancel();
     _hideTimer?.cancel();
     _tracksSub?.cancel();
     _errorSub?.cancel();
@@ -309,14 +313,15 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
 
   /// 本地播放与投屏共用同一份解析结果，杜绝「APP 内 403、投屏却能播」的
   /// 链路分叉。两条路径都必须从这里取 url 与 headers。
-  ResolvedPlayback _playback(UnifiedEpisode ep,
-          {required bool adFilterEnabled}) =>
-      resolvePlayback(
-        rawUrl: ep.url,
-        sourceHeaders: widget.source.headers,
-        adFilterEnabled: adFilterEnabled,
-        baseUrl: widget.source.api,
-      );
+  ResolvedPlayback _playback(
+    UnifiedEpisode ep, {
+    required bool adFilterEnabled,
+  }) => resolvePlayback(
+    rawUrl: ep.url,
+    sourceHeaders: widget.source.headers,
+    adFilterEnabled: adFilterEnabled,
+    baseUrl: widget.source.api,
+  );
 
   /// 去广告代理启用前的轻量探测：只取前 16 字节，任何失败都直接走直链。
   /// 探测本身绝不能阻断播放。
@@ -339,8 +344,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
   /// [fresh] = 一次全新的播放请求（换集 / 重试 / 用户主动换线路）。
   /// 递归回退（代理→直链、换线）必须传 false，否则会把回退额度重置成死循环。
   ///
-  /// [resumeAt] = 换线/换线路时保留的播放位置。新线路从 0 起播时用它续播，
-  /// 并在到位前用 [_resumeFloor] 拦住进度回写（旧实现会写成 0 附近）。
+  /// [resumeAt] 是换线时沿用的断点，到位前暂停回写进度。
   Future<void> _open({
     bool forceDirect = false,
     bool fresh = true,
@@ -355,12 +359,8 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       _proxyUsed = false;
       _failureHandledEpoch = -1;
     }
-    _resumeRetryTimer?.cancel();
-    _resumeRetryTimer = null;
-    _resumeFloor = resumeAt > const Duration(seconds: 1)
-        ? resumeAt - const Duration(seconds: 1)
-        : null;
-    _resumeFloorAt = _resumeFloor == null ? null : DateTime.now();
+    _resume.prepare(resumeAt);
+    _seekHold.clear();
     _errorGraceTimer?.cancel();
     _errorGraceTimer = null;
     final epoch = ++_openEpoch;
@@ -380,12 +380,15 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     // async 间隙不再读 context：开头一次性取好。
     final scope = AppScope.read(context);
     final jxParses = scope.marketSites.parses;
-    final playback =
-        _playback(ep, adFilterEnabled: scope.settings.sourcesAdFilter);
+    final playback = _playback(
+      ep,
+      adFilterEnabled: scope.settings.sourcesAdFilter,
+    );
     _attemptPlayback = playback;
     // 默认路径 = 直链 + mpv 双保险头注入。去广告代理只在「用户开启 + 是 HLS
     // + 上游探测通过 + 本集还没试过直链回退」时启用。
-    var wantProxy = !forceDirect &&
+    var wantProxy =
+        !forceDirect &&
         !_directRetried &&
         widget.resolvePlay == null &&
         widget.source.kind != SourceKind.spider &&
@@ -458,9 +461,10 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
         _attemptStage = '解析';
         if (jxParses.isEmpty) {
           ErrorLog.instance.record(
-              _diagLabel(playback, '无解析接口'),
-              '该地址不是媒体直链且没有配置 jx 解析接口，请到源市场扫描或粘贴带 parses 的配置',
-              StackTrace.current);
+            _diagLabel(playback, '无解析接口'),
+            '该地址不是媒体直链且没有配置 jx 解析接口，请到源市场扫描或粘贴带 parses 的配置',
+            StackTrace.current,
+          );
         } else {
           final parsed = await ParseEngine().resolve(url, parses: jxParses);
           if (!_isCurrentOpen(epoch)) return;
@@ -468,38 +472,46 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
             url = parsed.url;
           } else {
             ErrorLog.instance.record(
-                _diagLabel(playback, '解析失败'),
-                '全部 ${jxParses.length} 个解析接口均失败，仍尝试原地址',
-                StackTrace.current);
+              _diagLabel(playback, '解析失败'),
+              '全部 ${jxParses.length} 个解析接口均失败，仍尝试原地址',
+              StackTrace.current,
+            );
           }
         }
       }
       _attemptStage = '打开';
-      await _engine.open(Media(url, httpHeaders: playback.headers));
+      final watch = _startupWatch = Stopwatch()..start();
+      final engine = _engine;
+      final baseline = engine is MpvPlayerEngine
+          ? engine.textureFrameCount()
+          : null;
+      await engine.open(
+        Media(url, httpHeaders: playback.headers, start: _resume.target),
+      );
       if (!_isCurrentOpen(epoch)) return;
-      _subscribe();
-      if (resumeAt > Duration.zero) {
-        await _engine.seek(resumeAt);
-        if (!_isCurrentOpen(epoch)) return;
-        // seek 可能被未就绪的 demuxer 丢弃：2s 后仍远低于目标就补一次。
-        _resumeRetryTimer = Timer(const Duration(seconds: 2), () {
-          if (!mounted || !_isCurrentOpen(epoch)) return;
-          if (_position < resumeAt - const Duration(seconds: 5)) {
-            ErrorLog.instance.record(
-              '源播放',
-              '续播未到位，补救 seek ${resumeAt.inSeconds}s'
-              '（实际 ${_position.inSeconds}s）',
-            );
-            _engine.seek(resumeAt);
-          }
-        });
+      _resume.opened();
+      if (engine is MpvPlayerEngine && baseline != null) {
+        unawaited(
+          engine.recordNextTextureFrame(
+            baseline: baseline,
+            watch: watch,
+            cancelled: () =>
+                !mounted ||
+                !_isCurrentOpen(epoch) ||
+                !identical(_startupWatch, watch),
+            onPresented: (ms) {
+              ErrorLog.instance.record('源播放', '首帧提交 · ${ms}ms');
+            },
+          ),
+        );
       }
+      _subscribe();
       _danmaku = danmaku;
       ErrorLog.instance.record(
         '源播放',
         '打开 ${widget.source.name}/${_line.name}/${ep.title}'
-        '${resumeAt > Duration.zero ? ' resumeAt=${resumeAt.inSeconds}s' : ''}'
-        ' · ${_proxyUsed ? 'proxy' : 'direct'}',
+            '${resumeAt > Duration.zero ? ' resumeAt=${resumeAt.inSeconds}s' : ''}'
+            ' · ${_proxyUsed ? 'proxy' : 'direct'}',
       );
       setState(() {
         _loading = false;
@@ -508,11 +520,14 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       _armHideTimer();
       _recordHistory(finished: false);
     } catch (e, stack) {
-      await _handleFailure(e, stack,
-          epoch: epoch,
-          playback: playback,
-          forceDirect: forceDirect,
-          stage: _attemptStage);
+      await _handleFailure(
+        e,
+        stack,
+        epoch: epoch,
+        playback: playback,
+        forceDirect: forceDirect,
+        stage: _attemptStage,
+      );
     }
   }
 
@@ -559,19 +574,15 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       ErrorLog.instance.record(
         '源播放',
         '自动换线 ${_line.name} → ${nextLine.name}'
-        ' · 第 ${fromIndex + 1}/${fromEpisodes.length} 集'
-        ' → 第 ${nextIndex + 1}/${nextLine.episodes.length} 集'
-        ' · resumeAt=${resumeAt.inSeconds}s',
+            ' · 第 ${fromIndex + 1}/${fromEpisodes.length} 集'
+            ' → 第 ${nextIndex + 1}/${nextLine.episodes.length} 集'
+            ' · resumeAt=${resumeAt.inSeconds}s',
       );
       setState(() {
         _lineIndex++;
         _index = nextIndex;
       });
-      await _open(
-        forceDirect: forceDirect,
-        fresh: false,
-        resumeAt: resumeAt,
-      );
+      await _open(forceDirect: forceDirect, fresh: false, resumeAt: resumeAt);
       return;
     }
     // 终态失败才写健康分：换线优先级与冷却都依赖失败计数。
@@ -580,7 +591,8 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     setState(() {
       _loading = false;
       _playing = false;
-      _error = '播放失败（$stage）。可点「重试」或「换线路」；'
+      _error =
+          '播放失败（$stage）。可点「重试」或「换线路」；'
           '若仍失败请到「我的 → 关于」复制错误日志';
       _notice = null;
     });
@@ -629,10 +641,12 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
   void _applyTrackPreference() {
     if (_trackPrefApplied || !mounted) return;
     final tracks = _engine.state.tracks;
-    final audio =
-        tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
-    final subs =
-        tracks.subtitle.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    final audio = tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+    final subs = tracks.subtitle
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
     if (_prefAudioIndex == null &&
         _prefSubtitleIndex == null &&
         (_prefAudioKey ?? '').isEmpty &&
@@ -643,11 +657,19 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     if (audio.isEmpty && subs.isEmpty) return; // 轨道事件未到
     _trackPrefApplied = true;
     final audioTarget = _resolveTrackTarget(
-        _prefAudioIndex, _prefAudioKey, audio, (t) => TrackPreference.stableTrackKey(
-            language: t.language, title: t.title));
+      _prefAudioIndex,
+      _prefAudioKey,
+      audio,
+      (t) =>
+          TrackPreference.stableTrackKey(language: t.language, title: t.title),
+    );
     final subTarget = _resolveTrackTarget(
-        _prefSubtitleIndex, _prefSubtitleKey, subs, (t) => TrackPreference.stableTrackKey(
-            language: t.language, title: t.title));
+      _prefSubtitleIndex,
+      _prefSubtitleKey,
+      subs,
+      (t) =>
+          TrackPreference.stableTrackKey(language: t.language, title: t.title),
+    );
     if (audioTarget != null) {
       unawaited(_engine.setAudioTrack(audio[audioTarget]));
     }
@@ -684,26 +706,34 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     _completedSub?.cancel();
     _bufferingSub?.cancel();
     _posSub = _engine.stream.position.listen((p) {
+      _reportedPosition = p;
       if (!mounted) return;
-      // 换线续播未到位：不采信 0 附近的的位置，避免污染 _position 与断点。
-      final floor = _resumeFloor;
-      if (floor != null) {
-        if (p < floor) {
-          final since = _resumeFloorAt;
-          if (since == null ||
-              DateTime.now().difference(since) <= const Duration(seconds: 6)) {
+      final resume = _resume.target;
+      if (resume != null) {
+        switch (_resume.onPosition(p)) {
+          case PlaybackResumeAction.wait:
             return;
-          }
-          // 补救 seek 也失败：放弃保护，接受真实位置。
-          _resumeFloor = null;
-          ErrorLog.instance.record(
-            '源播放',
-            '续播放弃保护：期望 floor=${floor.inSeconds}s，实际 ${p.inSeconds}s',
-          );
-        } else {
-          _resumeFloor = null;
+          case PlaybackResumeAction.retry:
+            ErrorLog.instance.record(
+              '源播放',
+              '续播未到位：期望 ${resume.inSeconds}s，实际 ${p.inSeconds}s → 补救 seek',
+            );
+            unawaited(_engine.seek(resume));
+            return;
+          case PlaybackResumeAction.giveUp:
+            ErrorLog.instance.record(
+              '源播放',
+              '续播放弃保护：期望 ${resume.inSeconds}s，实际 ${p.inSeconds}s',
+            );
+          case PlaybackResumeAction.accept:
+            ErrorLog.instance.record(
+              '源播放',
+              '续播到位：期望 ${resume.inSeconds}s，实际 ${p.inSeconds}s',
+            );
         }
       }
+      _followHeldSeek(p, buffering: _buffering);
+      if (_seekHold.holding) return;
       setState(() => _position = p);
       // 有播放进度 = 已经出画：撤销待定的失败判定与已误报的面板。
       if (p > Duration.zero) _clearPendingFailure();
@@ -716,7 +746,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
         ErrorLog.instance.record(
           '源播放',
           '时长就绪 ${widget.source.name}/${widget.line.name}'
-          ' 第${_episode.index}集 · dur=${_format(d)}',
+              ' 第${_episode.index}集 · dur=${_format(d)}',
         );
       }
     });
@@ -734,11 +764,14 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       if (v && !_playingConfirmed) {
         _playingConfirmed = true;
         // 真正出画才记成功，对冲终态 recordFailure 造成的健康分单调下降。
-        unawaited(_health.recordSuccess(widget.source.id, 0).catchError((_) {}));
+        unawaited(
+          _health.recordSuccess(widget.source.id, 0).catchError((_) {}),
+        );
       }
     });
     _bufferingSub = _engine.stream.buffering.listen((v) {
       if (!mounted) return;
+      _followHeldSeek(_reportedPosition, buffering: v);
       setState(() => _buffering = v);
     });
     _completedSub = _engine.stream.completed.listen((completed) {
@@ -758,9 +791,8 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     final ep = _episode;
     final seconds = _position.inMilliseconds / 1000.0;
     if (!finished) {
-      // 换线后新线路从 0 起播：floor 之前的位置不是用户进度。
-      final floor = _resumeFloor;
-      if (floor != null && _position < floor) return;
+      // 换线后等断点得到确认再回写进度。
+      if (_resume.target != null) return;
       // 同集回退保护：自动换线/重载把位置打回 0 时，不覆盖断点。
       if (_allowHistoryRewind) {
         _allowHistoryRewind = false;
@@ -772,7 +804,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
           ErrorLog.instance.record(
             '源播放',
             '历史回退被拒：第${ep.index}集'
-            ' 存量 ${existing.position}s > 新 ${seconds}s',
+                ' 存量 ${existing.position}s > 新 ${seconds}s',
           );
           return;
         }
@@ -813,16 +845,22 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
           controller: controller,
           autofocus: true,
           maxLength: 100,
-          decoration: const InputDecoration(hintText: '说点什么…', border: OutlineInputBorder()),
+          decoration: const InputDecoration(
+            hintText: '说点什么…',
+            border: OutlineInputBorder(),
+          ),
           onSubmitted: (v) => Navigator.pop(context, v.trim().isNotEmpty),
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消')),
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text.trim().isNotEmpty),
-              child: const Text('发送')),
+            onPressed: () =>
+                Navigator.pop(context, controller.text.trim().isNotEmpty),
+            child: const Text('发送'),
+          ),
         ],
       ),
     );
@@ -863,7 +901,11 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
   /// （ffmpeg 带 Referer/UA），中继失败回退直投原始 URL（M1-6 / AC-21，
   /// 不再让「该集没有可投的流」终结投屏）；普通源直链（防盗链信号头经手机代理）。
   /// [scope] 由调用方捕获（闭包异步内不摸 context）。
-  Future<CastMedia?> _resolveCastMedia(UnifiedEpisode ep, int index, AppScope scope) async {
+  Future<CastMedia?> _resolveCastMedia(
+    UnifiedEpisode ep,
+    int index,
+    AppScope scope,
+  ) async {
     final title = '${widget.series.title} · ${ep.title}';
     if (widget.resolvePlay != null) {
       final ResolvedPlay resolved;
@@ -914,8 +956,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
             : null,
         // 剧集级封面随中继/直投两条路径一起透传（DIDL albumArtURI）。
         coverUrl: widget.series.coverUrl,
-        onRelayError: (e, st) =>
-            ErrorLog.instance.record('投屏中继回退直投', e, st),
+        onRelayError: (e, st) => ErrorLog.instance.record('投屏中继回退直投', e, st),
         // 诊断按中继会话隔离（11-09 二期）。
         relaySessionOf: () => _castRelaySession ?? '',
       );
@@ -927,8 +968,10 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       return media;
     }
     // 与 _open 共用同一份解析结果：URL 与 headers 口径完全一致。
-    final playback =
-        _playback(ep, adFilterEnabled: scope.settings.sourcesAdFilter);
+    final playback = _playback(
+      ep,
+      adFilterEnabled: scope.settings.sourcesAdFilter,
+    );
     return CastMedia(
       url: playback.url,
       title: title,
@@ -939,8 +982,7 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       episodeCount: _line.episodes.length,
       headers: _castHeaders(playback),
       mimeHint: playback.mimeType,
-      duration:
-          index == _index && _duration > Duration.zero ? _duration : null,
+      duration: index == _index && _duration > Duration.zero ? _duration : null,
       // M5-2 字幕接线点：CMS/spider 源目前不提供外挂字幕 URL，源无字幕就
       // 不传（DIDL 不写字幕标签、不制造噪声）；源补齐外挂字幕数据后在此
       // 传入 CastMedia.subtitleUrl 即全链路生效。
@@ -984,36 +1026,36 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     // M5-0：兼容模式选路的本机转码执行体（Go castRelayStart 适配器）。
     // 中继会话沿用 _castRelaySession 生命周期（停旧 → 起新 → 断开回收）。
     // R2/R3：选路决定的输出档位（hls/ts）与已登记的会话字幕一起透传。
-    castController.transcodeResolver = (m,
-        {relayFormat, relaySubtitleUrl, relayHostHint = ''}) async {
-      final oldSession = _castRelaySession;
-      _castRelaySession = null;
-      if (oldSession != null) {
-        try {
-          await scope.api.castRelayStop(oldSession);
-        } catch (_) {}
-      }
-      final relay = await scope.api.castRelayStart(
-        url: m.url,
-        userAgent: headerOf(m.headers, 'user-agent') ?? '',
-        referer: headerOf(m.headers, 'referer') ?? '',
-        format: relayFormat ?? '',
-        subtitleUrl: relaySubtitleUrl?.toString() ?? '',
-        quality: scope.settings.castRelayQuality,
-        // 11-09：按目标设备路由源 IP 生成产物 URL（否则多网卡下是 127.0.0.1）；
-        // 编码提示让 ts 档对 HEVC/AV1 源重编码（多数电视不认 HEVC over TS）。
-        hostHint: relayHostHint,
-        codecHint: m.codecHint,
-      );
-      _castRelayApi = scope.api;
-      _castRelaySession = relay['session'] as String?;
-      // M0-5：跟随中继取流日志进诊断（探针在会话回收时自停）。
-      final session = _castRelaySession;
-      if (session != null) {
-        CastRelayProbe.instance.watch(scope.api.castRelayStatus, session);
-      }
-      return relay['url'] as String?;
-    };
+    castController.transcodeResolver =
+        (m, {relayFormat, relaySubtitleUrl, relayHostHint = ''}) async {
+          final oldSession = _castRelaySession;
+          _castRelaySession = null;
+          if (oldSession != null) {
+            try {
+              await scope.api.castRelayStop(oldSession);
+            } catch (_) {}
+          }
+          final relay = await scope.api.castRelayStart(
+            url: m.url,
+            userAgent: headerOf(m.headers, 'user-agent') ?? '',
+            referer: headerOf(m.headers, 'referer') ?? '',
+            format: relayFormat ?? '',
+            subtitleUrl: relaySubtitleUrl?.toString() ?? '',
+            quality: scope.settings.castRelayQuality,
+            // 11-09：按目标设备路由源 IP 生成产物 URL（否则多网卡下是 127.0.0.1）；
+            // 编码提示让 ts 档对 HEVC/AV1 源重编码（多数电视不认 HEVC over TS）。
+            hostHint: relayHostHint,
+            codecHint: m.codecHint,
+          );
+          _castRelayApi = scope.api;
+          _castRelaySession = relay['session'] as String?;
+          // M0-5：跟随中继取流日志进诊断（探针在会话回收时自停）。
+          final session = _castRelaySession;
+          if (session != null) {
+            CastRelayProbe.instance.watch(scope.api.castRelayStatus, session);
+          }
+          return relay['url'] as String?;
+        };
     // 中继完成度快照（11-09 连播修复）：本集是否播完不依赖电视上报的
     // TrackDuration（实时 event HLS 多数报 0），改读产物进度。
     castController.relaySnapshotReader = () => CastRelayProbe.instance.snapshot;
@@ -1052,13 +1094,31 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
       final position = await castController.disconnect();
       _stopCastRelay();
       if (!mounted) return;
-      final behavior =
-          AppScope.read(context).settings.castDisconnectBehavior;
+      final behavior = AppScope.read(context).settings.castDisconnectBehavior;
       if (behavior == 'resumeLocal' && position > Duration.zero) {
+        _resume.clear();
         await _engine.seek(position);
         await _engine.play();
         if (mounted) setState(() {});
       }
+    }
+  }
+
+  void _followHeldSeek(Duration reported, {required bool buffering}) {
+    final decision = _seekHold.observe(
+      position: reported,
+      buffering: buffering,
+    );
+    if (decision == SeekHoldDecision.retry) {
+      final wanted = _seekHold.target;
+      if (wanted == null) return;
+      ErrorLog.instance.record(
+        '源播放',
+        '拖动未到位：期望 ${wanted.inSeconds}s，实际 ${reported.inSeconds}s → 缓冲后补跳',
+      );
+      unawaited(_engine.seek(wanted));
+    } else if (decision == SeekHoldDecision.giveUp && mounted) {
+      setState(() => _position = reported);
     }
   }
 
@@ -1100,15 +1160,20 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(
-                AppSpacing.s16, AppSpacing.s12, AppSpacing.s16, AppSpacing.s12),
+              AppSpacing.s16,
+              AppSpacing.s12,
+              AppSpacing.s16,
+              AppSpacing.s12,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   '选集（共 ${eps.length} 集）',
-                  style: theme.textTheme.titleSmall
-                      ?.copyWith(color: PlayerOverlayTokens.textPrimary),
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: PlayerOverlayTokens.textPrimary,
+                  ),
                 ),
                 AppGap.v(AppGapSize.s12),
                 Flexible(
@@ -1116,11 +1181,11 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
                     shrinkWrap: true,
                     gridDelegate:
                         const SliverGridDelegateWithMaxCrossAxisExtent(
-                      maxCrossAxisExtent: 84,
-                      mainAxisSpacing: 8,
-                      crossAxisSpacing: 8,
-                      childAspectRatio: 1.7,
-                    ),
+                          maxCrossAxisExtent: 84,
+                          mainAxisSpacing: 8,
+                          crossAxisSpacing: 8,
+                          childAspectRatio: 1.7,
+                        ),
                     itemCount: eps.length,
                     itemBuilder: (context, i) {
                       final bool selected = i == _index;
@@ -1129,8 +1194,9 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
                         color: selected
                             ? theme.colorScheme.primaryContainer
                             : theme.colorScheme.surfaceContainerHighest,
-                        borderRadius:
-                            BorderRadius.circular(AppSpacing.radiusSm),
+                        borderRadius: BorderRadius.circular(
+                          AppSpacing.radiusSm,
+                        ),
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
                           onTap: () => Navigator.of(sheetContext).pop(i),
@@ -1179,8 +1245,8 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
     ErrorLog.instance.record(
       '源播放',
       '手动换线路 ${_line.name} → ${nextLine.name}'
-      ' · 保留第 ${fromIndex + 1} 集 → 第 ${nextIndex + 1} 集'
-      ' · resumeAt=${resumeAt.inSeconds}s',
+          ' · 保留第 ${fromIndex + 1} 集 → 第 ${nextIndex + 1} 集'
+          ' · resumeAt=${resumeAt.inSeconds}s',
     );
     setState(() {
       _lineIndex = nextLineIndex;
@@ -1206,363 +1272,414 @@ class _SourcePlayerScreenState extends State<SourcePlayerScreen> {
         return KeyEventResult.ignored;
       },
       child: Scaffold(
-      backgroundColor: PlayerOverlayTokens.videoBlack,
-      appBar: _showControls
-          ? AppBar(
-              backgroundColor: PlayerOverlayTokens.hudFill,
-              foregroundColor: PlayerOverlayTokens.textPrimary,
-              title: Text('${widget.series.title} · ${ep.title}',
-                  style: const TextStyle(fontSize: 16)),
-              actions: [
-                IconButton(
-                  tooltip: '音轨 / 字幕',
-                  icon: const Icon(AppIcons.subtitle),
-                  onPressed: () {
-                    showPlayerTracksSheet(context, _engine,
-                      initialSubtitleDelay: _subDelay,
-                      onAudioTrackSelected: (idx, key) async {
-                        setState(() {
-                          _prefAudioIndex = idx;
-                          _prefAudioKey = key.isEmpty ? null : key;
-                        });
-                        try {
-                          await _history.setPlaybackPrefs(
-                            seriesId: widget.series.historyKey,
-                            audioTrackIndex: idx,
-                            audioTrackKey: key,
-                          );
-                        } catch (_) {}
-                      },
-                      onSubtitleTrackSelected: (idx, key) async {
-                        setState(() {
-                          _prefSubtitleIndex = idx;
-                          _prefSubtitleKey = key.isEmpty ? null : key;
-                        });
-                        try {
-                          await _history.setPlaybackPrefs(
-                            seriesId: widget.series.historyKey,
-                            subtitleTrackIndex: idx,
-                            subtitleTrackKey: key,
-                          );
-                        } catch (_) {}
-                      },
-                      onSubtitleDelayChanged: (delayMs) async {
-                        setState(() => _subDelay = delayMs / 1000.0);
-                        try {
-                          await _history.setPlaybackPrefs(
-                            seriesId: widget.series.historyKey,
-                            subtitleDelayMs: delayMs.round(),
-                          );
-                        } catch (_) {}
-                      });
-                  },
+        backgroundColor: PlayerOverlayTokens.videoBlack,
+        appBar: _showControls
+            ? AppBar(
+                backgroundColor: PlayerOverlayTokens.hudFill,
+                foregroundColor: PlayerOverlayTokens.textPrimary,
+                title: Text(
+                  '${widget.series.title} · ${ep.title}',
+                  style: const TextStyle(fontSize: 16),
                 ),
-                ListenableBuilder(
-                  listenable: castController,
-                  builder: (context, _) => IconButton(
-                    tooltip: '投屏',
-                    icon: Icon(castController.isCasting
-                        ? AppIcons.castConnected
-                        : AppIcons.cast),
-                    onPressed: _openCastSheet,
+                actions: [
+                  IconButton(
+                    tooltip: '音轨 / 字幕',
+                    icon: const Icon(AppIcons.subtitle),
+                    onPressed: () {
+                      showPlayerTracksSheet(
+                        context,
+                        _engine,
+                        initialSubtitleDelay: _subDelay,
+                        onAudioTrackSelected: (idx, key) async {
+                          setState(() {
+                            _prefAudioIndex = idx;
+                            _prefAudioKey = key.isEmpty ? null : key;
+                          });
+                          try {
+                            await _history.setPlaybackPrefs(
+                              seriesId: widget.series.historyKey,
+                              audioTrackIndex: idx,
+                              audioTrackKey: key,
+                            );
+                          } catch (_) {}
+                        },
+                        onSubtitleTrackSelected: (idx, key) async {
+                          setState(() {
+                            _prefSubtitleIndex = idx;
+                            _prefSubtitleKey = key.isEmpty ? null : key;
+                          });
+                          try {
+                            await _history.setPlaybackPrefs(
+                              seriesId: widget.series.historyKey,
+                              subtitleTrackIndex: idx,
+                              subtitleTrackKey: key,
+                            );
+                          } catch (_) {}
+                        },
+                        onSubtitleDelayChanged: (delayMs) async {
+                          setState(() => _subDelay = delayMs / 1000.0);
+                          try {
+                            await _history.setPlaybackPrefs(
+                              seriesId: widget.series.historyKey,
+                              subtitleDelayMs: delayMs.round(),
+                            );
+                          } catch (_) {}
+                        },
+                      );
+                    },
+                  ),
+                  ListenableBuilder(
+                    listenable: castController,
+                    builder: (context, _) => IconButton(
+                      tooltip: '投屏',
+                      icon: Icon(
+                        castController.isCasting
+                            ? AppIcons.castConnected
+                            : AppIcons.cast,
+                      ),
+                      onPressed: _openCastSheet,
+                    ),
+                  ),
+                ],
+              )
+            : null,
+        body: GestureDetector(
+          // 必须 opaque：默认 `deferToChild` 时，画面空白处（Video 是 Texture、
+          // 弹幕层已 IgnorePointer）没有任何子节点命中的前提下，这个 GestureDetector
+          // 自己也不参与命中 → 控制栏隐藏后点画面完全无反应（用户实测两次）。
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggleControls,
+          child: Stack(
+            children: [
+              Center(child: Video(controller: _engine.videoController)),
+              // 弹幕层必须 IgnorePointer：CustomPaint 默认 hitTest 为真，铺满全屏
+              // 会把画面点击吃成「点弹幕」（红果播放器同一处分层）。
+              // 注意它**不能**替代外层 `behavior: opaque`：弹幕关闭时这一层是
+              // SizedBox.shrink，点击仍然会落到空处。
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DanmakuOverlay(
+                    items: _danmaku,
+                    position: _position,
+                    enabled: _danmakuEnabled,
+                    // 暂停时冻结在原地，只停 ticker（与红果播放器一致）。
+                    animating: _playing,
+                    blockWords: AppScope.read(context)
+                        .settings
+                        .biliDanmakuBlockWords,
+                    rows: AppScope.read(context).settings.danmakuRows,
+                    scrollDuration: Duration(
+                      milliseconds: AppScope.read(context)
+                          .settings
+                          .danmakuSpeedMs,
+                    ),
+                    textSize: AppScope.read(context).settings.danmakuFontSize
+                        .toDouble(),
+                    opacity:
+                        AppScope.read(context).settings.danmakuOpacity / 100,
+                    stroke: AppScope.read(context).settings.danmakuStroke,
+                    mergeSame: AppScope.read(context).settings.danmakuMergeSame,
+                  ),
+                ),
+              ),
+              // 常驻悬浮返回：AppBar 只在控件条显示时出现，控件条 4 秒自动隐藏
+              // 后用户找不到返回（B站播放退不出的主诉）。这个按钮不随控件隐藏。
+              Positioned(
+                top: 10,
+                left: 10,
+                child: Material(
+                  color: PlayerOverlayTokens.hudFill,
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () => Navigator.of(context).maybePop(),
+                    child: const Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        AppSpacing.s8,
+                        AppSpacing.s8,
+                        AppSpacing.s8,
+                        AppSpacing.s8,
+                      ),
+                      child: Icon(
+                        AppIcons.back,
+                        color: PlayerOverlayTokens.textPrimary,
+                        size: 22,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              // 常驻悬浮投屏：控件条隐藏后顶栏的投屏按钮会一起消失（实测主诉），
+              // 这里补一个不随控件隐藏的入口；控件显示时由顶栏那个负责，不重复。
+              if (!_showControls)
+                Positioned(
+                  top: 10,
+                  right: 10,
+                  child: CastFabButton(onPressed: _openCastSheet),
+                ),
+              if (_loading) const Center(child: AppLoading()),
+              // 解析提示只是信息条，不用失败面板；可手动关闭。
+              if (_notice != null)
+                Positioned(
+                  top: 56,
+                  left: 16,
+                  right: 16,
+                  child: SafeArea(
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(
+                        AppSpacing.s12,
+                        AppSpacing.s8,
+                        AppSpacing.s12,
+                        AppSpacing.s8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: PlayerOverlayTokens.hudFill,
+                        borderRadius: BorderRadius.all(
+                          Radius.circular(AppSpacing.radiusSm),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _notice!,
+                              style: const TextStyle(
+                                color: PlayerOverlayTokens.textSecondary,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                          InkWell(
+                            onTap: () => setState(() => _notice = null),
+                            child: const Icon(
+                              AppIcons.close,
+                              size: 16,
+                              color: PlayerOverlayTokens.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              // 双保险：只要已经出画，就不再把失败面板盖到画面上。
+              if (_error != null && !_isVisiblyPlaying)
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_error!, style: PlayerOverlayTokens.styleSecondary),
+                      AppGap.v(AppGapSize.s12),
+                      Wrap(
+                        spacing: 8,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          FilledButton.tonal(
+                            onPressed: _open,
+                            child: const Text('重试'),
+                          ),
+                          OutlinedButton(
+                            onPressed: _retryNextLine,
+                            child: const Text('换线路'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              if (_showControls) ...[
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: MouseRegion(
+                    // 鼠标在控制栏上移动就顺延隐藏计时（红果 PlayerControlsSurface
+                    // 同款）：用户正在找按钮时控制栏不该自己消失。
+                    onHover: (_) {
+                      if (_showControls) _armHideTimer();
+                    },
+                    child: Container(
+                      color: PlayerOverlayTokens.hudFill,
+                      padding: const EdgeInsets.fromLTRB(
+                        AppSpacing.s12,
+                        AppSpacing.s8,
+                        AppSpacing.s12,
+                        AppSpacing.s8,
+                      ),
+                      child: SafeArea(
+                        top: false,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                // 与红果播放器一致的左下角组：上一集 / 播放 / 下一集 / 选集。
+                                IconButton(
+                                  tooltip: '上一集',
+                                  icon: const Icon(
+                                    AppIcons.prev,
+                                    color: PlayerOverlayTokens.textPrimary,
+                                  ),
+                                  onPressed: _index > 0
+                                      ? () => _switchEpisode(_index - 1)
+                                      : null,
+                                ),
+                                IconButton(
+                                  icon: Icon(
+                                    _playing ? AppIcons.pause : AppIcons.play,
+                                  ),
+                                  color: PlayerOverlayTokens.textPrimary,
+                                  tooltip: _playing ? '暂停' : '播放',
+                                  onPressed: () => _engine.playOrPause(),
+                                ),
+                                IconButton(
+                                  tooltip: '下一集',
+                                  icon: const Icon(
+                                    AppIcons.next,
+                                    color: PlayerOverlayTokens.textPrimary,
+                                  ),
+                                  onPressed: _index < _line.episodes.length - 1
+                                      ? () => _switchEpisode(_index + 1)
+                                      : null,
+                                ),
+                                IconButton(
+                                  tooltip: '选集',
+                                  icon: const Icon(
+                                    Icons.format_list_numbered,
+                                    color: PlayerOverlayTokens.textPrimary,
+                                  ),
+                                  onPressed: _openEpisodePicker,
+                                ),
+                                Text(
+                                  '${_format(_position)} / ${_format(_duration)}',
+                                  style: const TextStyle(
+                                    color: PlayerOverlayTokens.textSecondary,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                const Spacer(),
+                                if (_buffering) const AppLoading.inline(),
+                                if (widget.onSendDanmaku != null)
+                                  IconButton(
+                                    tooltip: '发弹幕',
+                                    icon: const Icon(
+                                      AppIcons.editNote,
+                                      color: PlayerOverlayTokens.textPrimary,
+                                    ),
+                                    onPressed: () => _showDanmakuSender(ep),
+                                  ),
+                                // 该来源没有弹幕数据（如西饭）时不显示开关：
+                                // 否则用户点开「弹幕开」却永远看不到任何弹幕。
+                                if (widget.loadDanmaku != null)
+                                  GestureDetector(
+                                    // 长按进「弹幕设置」（内含屏蔽词入口）。
+                                    onLongPress: _showDanmakuSettings,
+                                    child: ListenableBuilder(
+                                      // 弹幕开关读全局设置：设置变化（含设置页/其他
+                                      // 播放器改动）也要即时反映到图标颜色。
+                                      listenable: Listenable.merge([
+                                        castController,
+                                        AppScope.read(context).settings,
+                                      ]),
+                                      builder: (context, _) => IconButton(
+                                        tooltip: '关闭/开启弹幕（长按设置屏蔽词）',
+                                        icon: Icon(
+                                          AppIcons.subtitle,
+                                          color: _danmakuEnabled
+                                              ? PlayerOverlayTokens.textPrimary
+                                              : PlayerOverlayTokens
+                                                    .textTertiary,
+                                        ),
+                                        onPressed: () {
+                                          final settings = AppScope.read(
+                                            context,
+                                          ).settings;
+                                          settings.danmakuEnabled =
+                                              !settings.danmakuEnabled;
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            SizedBox(
+                              height: 28,
+                              child: SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 3,
+                                  thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 6,
+                                  ),
+                                ),
+                                child: Slider(
+                                  value: _duration.inMilliseconds <= 0
+                                      ? 0
+                                      : _position.inMilliseconds
+                                            .clamp(0, _duration.inMilliseconds)
+                                            .toDouble(),
+                                  max: _duration.inMilliseconds
+                                      .toDouble()
+                                      .clamp(1, double.maxFinite),
+                                  onChanged: (v) {
+                                    // 用户主动回拖：清掉换线保护并允许一次回退写盘。
+                                    _allowHistoryRewind = true;
+                                    _resume.clear();
+                                    final target = Duration(
+                                      milliseconds: v.toInt(),
+                                    );
+                                    _seekHold.arm(target);
+                                    setState(() => _position = target);
+                                    _engine.seek(target);
+                                  },
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              height: 36,
+                              child: ListView(
+                                scrollDirection: Axis.horizontal,
+                                children: [
+                                  // 用列表下标切集：`e.index` 是集号，锁定集被排除后
+                                  // 与下标会错位（点第 3 集却播第 4 集）。
+                                  for (final (i, e) in _line.episodes.indexed)
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 6),
+                                      child: i == _index
+                                          ? FilledButton.tonal(
+                                              onPressed: () {},
+                                              child: Text(
+                                                e.title,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                            )
+                                          : OutlinedButton(
+                                              onPressed: () =>
+                                                  _switchEpisode(i),
+                                              child: Text(
+                                                e.title,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: PlayerOverlayTokens
+                                                      .textSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ],
-            )
-          : null,
-      body: GestureDetector(
-        // 必须 opaque：默认 `deferToChild` 时，画面空白处（Video 是 Texture、
-        // 弹幕层已 IgnorePointer）没有任何子节点命中的前提下，这个 GestureDetector
-        // 自己也不参与命中 → 控制栏隐藏后点画面完全无反应（用户实测两次）。
-        behavior: HitTestBehavior.opaque,
-        onTap: _toggleControls,
-        child: Stack(
-          children: [
-            Center(
-              child: Video(controller: _engine.videoController),
-            ),
-            // 弹幕层必须 IgnorePointer：CustomPaint 默认 hitTest 为真，铺满全屏
-            // 会把画面点击吃成「点弹幕」（红果播放器同一处分层）。
-            // 注意它**不能**替代外层 `behavior: opaque`：弹幕关闭时这一层是
-            // SizedBox.shrink，点击仍然会落到空处。
-            Positioned.fill(
-              child: IgnorePointer(
-                child: DanmakuOverlay(
-                  items: _danmaku,
-                  position: _position,
-                  enabled: _danmakuEnabled,
-                  // 暂停时冻结在原地，只停 ticker（与红果播放器一致）。
-                  animating: _playing,
-                  blockWords:
-                      AppScope.read(context).settings.biliDanmakuBlockWords,
-                  rows: AppScope.read(context).settings.danmakuRows,
-                  scrollDuration: Duration(
-                      milliseconds:
-                          AppScope.read(context).settings.danmakuSpeedMs),
-                  textSize: AppScope.read(context)
-                      .settings
-                      .danmakuFontSize
-                      .toDouble(),
-                  opacity:
-                      AppScope.read(context).settings.danmakuOpacity / 100,
-                  stroke: AppScope.read(context).settings.danmakuStroke,
-                  mergeSame: AppScope.read(context).settings.danmakuMergeSame,
-                ),
-              ),
-            ),
-            // 常驻悬浮返回：AppBar 只在控件条显示时出现，控件条 4 秒自动隐藏
-            // 后用户找不到返回（B站播放退不出的主诉）。这个按钮不随控件隐藏。
-            Positioned(
-              top: 10,
-              left: 10,
-              child: Material(
-                color: PlayerOverlayTokens.hudFill,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: () => Navigator.of(context).maybePop(),
-                  child: const Padding(
-                    padding: EdgeInsets.fromLTRB(AppSpacing.s8, AppSpacing.s8, AppSpacing.s8, AppSpacing.s8),
-                    child: Icon(AppIcons.back,
-                        color: PlayerOverlayTokens.textPrimary, size: 22),
-                  ),
-                ),
-              ),
-            ),
-            // 常驻悬浮投屏：控件条隐藏后顶栏的投屏按钮会一起消失（实测主诉），
-            // 这里补一个不随控件隐藏的入口；控件显示时由顶栏那个负责，不重复。
-            if (!_showControls)
-              Positioned(
-                top: 10,
-                right: 10,
-                child: CastFabButton(onPressed: _openCastSheet),
-              ),
-            if (_loading)
-              const Center(child: AppLoading()),
-            // 解析提示只是信息条，不用失败面板；可手动关闭。
-            if (_notice != null)
-              Positioned(
-                top: 56,
-                left: 16,
-                right: 16,
-                child: SafeArea(
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(AppSpacing.s12, AppSpacing.s8, AppSpacing.s12, AppSpacing.s8),
-                    decoration: BoxDecoration(
-                      color: PlayerOverlayTokens.hudFill,
-                      borderRadius: BorderRadius.all(Radius.circular(AppSpacing.radiusSm)),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(_notice!,
-                              style: const TextStyle(
-                                  color: PlayerOverlayTokens.textSecondary, fontSize: 12)),
-                        ),
-                        InkWell(
-                          onTap: () => setState(() => _notice = null),
-                          child: const Icon(AppIcons.close,
-                              size: 16, color: PlayerOverlayTokens.textTertiary),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            // 双保险：只要已经出画，就不再把失败面板盖到画面上。
-            if (_error != null && !_isVisiblyPlaying)
-              Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(_error!,
-                        style:
-                            PlayerOverlayTokens.styleSecondary),
-                    AppGap.v(AppGapSize.s12),
-                    Wrap(
-                      spacing: 8,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        FilledButton.tonal(
-                          onPressed: _open,
-                          child: const Text('重试'),
-                        ),
-                        OutlinedButton(
-                          onPressed: _retryNextLine,
-                          child: const Text('换线路'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            if (_showControls) ...[
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: MouseRegion(
-                  // 鼠标在控制栏上移动就顺延隐藏计时（红果 PlayerControlsSurface
-                  // 同款）：用户正在找按钮时控制栏不该自己消失。
-                  onHover: (_) {
-                    if (_showControls) _armHideTimer();
-                  },
-                  child: Container(
-                    color: PlayerOverlayTokens.hudFill,
-                    padding:
-                        const EdgeInsets.fromLTRB(AppSpacing.s12, AppSpacing.s8, AppSpacing.s12, AppSpacing.s8),
-                    child: SafeArea(
-                      top: false,
-                      child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            // 与红果播放器一致的左下角组：上一集 / 播放 / 下一集 / 选集。
-                            IconButton(
-                              tooltip: '上一集',
-                              icon: const Icon(AppIcons.prev,
-                                  color: PlayerOverlayTokens.textPrimary),
-                              onPressed: _index > 0
-                                  ? () => _switchEpisode(_index - 1)
-                                  : null,
-                            ),
-                            IconButton(
-                              icon: Icon(_playing
-                                  ? AppIcons.pause
-                                  : AppIcons.play),
-                              color: PlayerOverlayTokens.textPrimary,
-                              tooltip: _playing ? '暂停' : '播放',
-                              onPressed: () => _engine.playOrPause(),
-                            ),
-                            IconButton(
-                              tooltip: '下一集',
-                              icon: const Icon(AppIcons.next,
-                                  color: PlayerOverlayTokens.textPrimary),
-                              onPressed: _index < _line.episodes.length - 1
-                                  ? () => _switchEpisode(_index + 1)
-                                  : null,
-                            ),
-                            IconButton(
-                              tooltip: '选集',
-                              icon: const Icon(Icons.format_list_numbered,
-                                  color: PlayerOverlayTokens.textPrimary),
-                              onPressed: _openEpisodePicker,
-                            ),
-                            Text(
-                              '${_format(_position)} / ${_format(_duration)}',
-                              style: const TextStyle(
-                                  color: PlayerOverlayTokens.textSecondary, fontSize: 12),
-                            ),
-                            const Spacer(),
-                            if (_buffering)
-                              const AppLoading.inline(),
-                            if (widget.onSendDanmaku != null)
-                              IconButton(
-                                tooltip: '发弹幕',
-                                icon: const Icon(AppIcons.editNote,
-                                    color: PlayerOverlayTokens.textPrimary),
-                                onPressed: () => _showDanmakuSender(ep),
-                              ),
-                            // 该来源没有弹幕数据（如西饭）时不显示开关：
-                            // 否则用户点开「弹幕开」却永远看不到任何弹幕。
-                            if (widget.loadDanmaku != null)
-                              GestureDetector(
-                                // 长按进「弹幕设置」（内含屏蔽词入口）。
-                                onLongPress: _showDanmakuSettings,
-                                child: ListenableBuilder(
-                                  // 弹幕开关读全局设置：设置变化（含设置页/其他
-                                  // 播放器改动）也要即时反映到图标颜色。
-                                  listenable: Listenable.merge([
-                                    castController,
-                                    AppScope.read(context).settings,
-                                  ]),
-                                  builder: (context, _) => IconButton(
-                                    tooltip:
-                                        '关闭/开启弹幕（长按设置屏蔽词）',
-                                    icon: Icon(
-                                      AppIcons.subtitle,
-                                      color: _danmakuEnabled
-                                          ? PlayerOverlayTokens.textPrimary
-                                          : PlayerOverlayTokens.textTertiary,
-                                    ),
-                                    onPressed: () {
-                                      final settings =
-                                          AppScope.read(context).settings;
-                                      settings.danmakuEnabled =
-                                          !settings.danmakuEnabled;
-                                    },
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        SizedBox(
-                          height: 28,
-                          child: SliderTheme(
-                            data: SliderTheme.of(context).copyWith(
-                              trackHeight: 3,
-                              thumbShape: const RoundSliderThumbShape(
-                                  enabledThumbRadius: 6),
-                            ),
-                            child: Slider(
-                              value: _duration.inMilliseconds <= 0
-                                  ? 0
-                                  : _position.inMilliseconds
-                                      .clamp(0, _duration.inMilliseconds)
-                                      .toDouble(),
-                              max: _duration.inMilliseconds
-                                      .toDouble()
-                                      .clamp(1, double.maxFinite),
-                              onChanged: (v) {
-                                // 用户主动回拖：清掉换线保护并允许一次回退写盘。
-                                _allowHistoryRewind = true;
-                                _resumeFloor = null;
-                                final target =
-                                    Duration(milliseconds: v.toInt());
-                                setState(() => _position = target);
-                                _engine.seek(target);
-                              },
-                            ),
-                          ),
-                        ),
-                        SizedBox(
-                          height: 36,
-                          child: ListView(
-                            scrollDirection: Axis.horizontal,
-                            children: [
-                              // 用列表下标切集：`e.index` 是集号，锁定集被排除后
-                              // 与下标会错位（点第 3 集却播第 4 集）。
-                              for (final (i, e) in _line.episodes.indexed)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 6),
-                                  child: i == _index
-                                      ? FilledButton.tonal(
-                                          onPressed: () {},
-                                          child: Text(e.title,
-                                              style: const TextStyle(
-                                                  fontSize: 12)))
-                                      : OutlinedButton(
-                                          onPressed: () => _switchEpisode(i),
-                                          child: Text(e.title,
-                                              style: const TextStyle(
-                                                  fontSize: 12,
-                                                  color: PlayerOverlayTokens.textSecondary)),
-                                        ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  ),
-                ),
-              ),
             ],
-          ],
+          ),
         ),
-      ),
       ),
     );
   }

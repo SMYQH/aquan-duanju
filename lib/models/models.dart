@@ -537,7 +537,7 @@ class PlaybackResult {
   /// 仍下发播放模型，靠本字段报警，不能丢——丢了就会裸开加密流）。
   final ContentKeyError? contentKeyError;
 
-  /// 这条模型实际来自哪条取流通道：v5 / webplay / appchain / app-sdk。
+  /// 这条模型实际来自哪条取流通道：v5 / appchain / app-sdk。
   /// 只用于日志与诊断，空串表示桥没给（老档案/本地播放）。
   final String channel;
 

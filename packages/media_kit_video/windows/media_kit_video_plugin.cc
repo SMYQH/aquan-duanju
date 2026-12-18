@@ -197,6 +197,11 @@ void MediaKitVideoPlugin::HandleMethodCall(
     }
     video_output_manager_->SetSize(handle_value, width_value, height_value);
     result->Success(flutter::EncodableValue(std::monostate{}));
+  } else if (method_call.method_name() == "VideoOutputManager.FrameCount") {
+    const auto& arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+    const auto& handle = std::get<std::string>(arguments.at(flutter::EncodableValue("handle")));
+    result->Success(flutter::EncodableValue(
+        video_output_manager_->FrameCount(std::stoll(handle))));
   } else if (method_call.method_name().compare("Utils.EnterNativeFullscreen") ==
              0) {
     auto window =

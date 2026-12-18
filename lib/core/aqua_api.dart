@@ -187,7 +187,7 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
   }
 
   /// 运行时设置红果取址通道（来自远程 runtime.json）。
-  /// [channel] 取 "" / v5 / webplay / appchain。
+  /// [channel] 取 "" / v5 / appchain。
   Future<Map<String, dynamic>> configurePlaybackChannel(String channel) async {
     final r = await _client.call('configurePlaybackChannel', [
       {'channel': channel},
@@ -273,9 +273,8 @@ class AquaApi implements AquaImageFetcher, MangaPageFetcher {
   Future<PlaybackResult> resolvePlayback(String episodeId) async =>
       PlaybackResult.fromJson(_map(await _client.call('resolvePlayback', [episodeId])));
 
-  /// 走官网 protected/play-info 通道解析播放地址（免 App 签名）。
-  /// 旧 App 取流接口自 2026-10-15 起对第三方客户端封死时，这条是当前唯一可用通道。
-  /// 返回结构与 resolvePlayback 一致；DASH 双轨的音轨地址在 playback.audioUrl。
+  /// 通过当前配置的红果通道解析播放地址。
+  /// FFI 方法名与参数保留原来的接口形状。
   Future<PlaybackResult> resolvePlaybackWeb(
     String seriesId,
     String episodeId, {

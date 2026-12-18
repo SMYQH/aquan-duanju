@@ -25,7 +25,7 @@ class RuntimeConfig {
     'https://xget.xi-xu.me/gh/wjsqqj/aquan-duanju/raw/main/',
   ];
 
-  /// 当前生效的通道：""（全链）/ v5 / webplay / appchain。
+  /// 当前生效的通道：""（默认 v5）/ v5 / appchain。
   static String channel = '';
 
   static SharedPreferences? _prefs;
@@ -53,13 +53,12 @@ class RuntimeConfig {
     }
   }
 
-  /// 解析配置值。无法识别的取值按 ""（默认全链）处理。
+  /// 解析配置值。无法识别的取值按 ""（默认 v5）处理。
   static String? parse(Object? raw) {
     if (raw == null) return null;
     final s = raw.toString().trim().toLowerCase();
     switch (s) {
       case 'v5':
-      case 'webplay':
       case 'appchain':
         return s;
       default:

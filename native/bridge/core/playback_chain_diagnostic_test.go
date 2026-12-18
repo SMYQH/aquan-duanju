@@ -11,57 +11,48 @@ import (
 	"testing"
 
 	"github.com/beilunyang/openhongguo/sdk"
-	"github.com/wjsqqj/aquan-core/webplay"
 )
 
-// 整条解析链都失败时，被丢弃的 v5 / appchain 原因要挂进错误信封的 diagnostic
-// 字段；对外的 code / message / retryable 仍是 web 通道原错误。11-26：日志里
-// 只剩「webplay 取流失败，回落旧接口: …403」，两次「选集先失败再成功」因此
-// 判断不了 v5 为什么失败。
-func TestResolvePlaybackWebChainFailureCarriesDiagnostic(t *testing.T) {
+func TestResolvePlaybackWebRetiredChannelUsesDefault(t *testing.T) {
 	v5ResetForTest()
-	// 三级全部在发请求之前就失败：v5 无客户端、webplay 不支持的档位、
-	// appchain 非法分集 ID——离线可复现，不触网，也不动 v5 / appchain 熔断计数。
-	raw := func(s string) json.RawMessage {
-		b, _ := json.Marshal(s)
-		return b
+	t.Cleanup(func() { setPlaybackChannel("") })
+	for _, channel := range []string{"", "webplay", "v5"} {
+		t.Run(channel, func(t *testing.T) {
+			setPlaybackChannel(channel)
+			v, err := methods["resolvePlaybackWeb"](context.Background(), nil,
+				[]json.RawMessage{json.RawMessage("\"series\""), json.RawMessage("\"12345\""), json.RawMessage("\"720p\"")})
+			if v != nil || !errors.Is(err, sdk.ErrPlaybackUnavailable) {
+				t.Fatalf("应直接返回默认通道的取流失败: v=%v err=%v", v, err)
+			}
+			m := errorJSON(err)
+			if m["code"] != "PLAYBACK_UNAVAILABLE" || m["diagnostic"] != "v5: hongguo-v5: unavailable: client-missing" {
+				t.Fatalf("应保留默认通道的失败原因: %v", m)
+			}
+		})
 	}
-	v, err := methods["resolvePlaybackWeb"](context.Background(), nil,
-		[]json.RawMessage{raw("series"), raw("not-an-id"), raw("540p")})
-	if v != nil || err == nil {
-		t.Fatalf("三级全失败应返回错误: v=%v err=%v", v, err)
-	}
+}
 
-	m := errorJSON(err)
-	if m["code"] != "UNKNOWN" || m["retryable"] != false {
-		t.Fatalf("对外的 code / retryable 应是 web 通道原错误的: %v", m)
-	}
-	msg, _ := m["message"].(string)
-	if !strings.Contains(msg, `unsupported definition "540p"`) || strings.Contains(msg, "v5:") {
-		t.Fatalf("message 应仍是 web 通道原错误、不混入诊断: %q", msg)
-	}
-	const want = "v5: hongguo-v5: unavailable: client-missing · appchain: appchain: invalid episode ID"
-	if got := m["diagnostic"]; got != want {
-		t.Fatalf("diagnostic = %v, want %q", got, want)
-	}
-	if out := envelopeJSON(nil, err); !strings.Contains(out, `"diagnostic":"`+want+`"`) {
-		t.Fatalf("错误信封应带 diagnostic 字段: %s", out)
+func TestPlaybackChannelErrorKeepsAuthenticationRequired(t *testing.T) {
+	failure := fmt.Errorf("%w: %w", ErrV5Unavailable, sdk.ErrAuthenticationRequired)
+	err := playbackChannelError(context.Background(), "v5", failure)
+	if m := errorJSON(err); m["code"] != "AUTHENTICATION_REQUIRED" || m["retryable"] != false {
+		t.Fatalf("明确的登录限制应保留: %v", m)
 	}
 }
 
 // withDiagnostic 不改变错误语义：errors.Is / code / retryable 透传，信封只在
 // 诊断非空时多出 diagnostic 字段。
 func TestWithDiagnosticKeepsErrorContract(t *testing.T) {
-	base := fmt.Errorf("%w: HTTP 403", webplay.ErrLoginRequired)
+	base := fmt.Errorf("%w: HTTP 403", sdk.ErrAuthenticationRequired)
 	wrapped := withDiagnostic(base, "v5: down")
-	if !errors.Is(wrapped, webplay.ErrLoginRequired) || errors.Unwrap(wrapped) != base {
+	if !errors.Is(wrapped, sdk.ErrAuthenticationRequired) || errors.Unwrap(wrapped) != base {
 		t.Fatalf("应沿 Unwrap 链保留原错误: %v", wrapped)
 	}
 	if wrapped.Error() != base.Error() {
 		t.Fatalf("message 不应变: %q", wrapped.Error())
 	}
 	m := errorJSON(wrapped)
-	if m["code"] != "WEB_LOGIN_REQUIRED" || m["retryable"] != false || m["diagnostic"] != "v5: down" {
+	if m["code"] != "AUTHENTICATION_REQUIRED" || m["retryable"] != false || m["diagnostic"] != "v5: down" {
 		t.Fatalf("code / retryable 应透传且带 diagnostic: %v", m)
 	}
 	limited := withDiagnostic(fmt.Errorf("%w: later", sdk.ErrRateLimited), "v5: down")
@@ -103,22 +94,11 @@ func TestRestoreMissingPlaybackProfilePreservesExistingProfile(t *testing.T) {
 	}
 }
 
-// chainFailureDiagnostic：nil 环节省略、换行压平、单环节原因按字节截断。
-func TestChainFailureDiagnostic(t *testing.T) {
-	if got := chainFailureDiagnostic(nil, nil); got != "" {
-		t.Fatalf("没有失败环节不应产生诊断: %q", got)
-	}
-	v5 := errors.New("hongguo-v5: unavailable: v5: pure: rejected\nnative: response-empty")
-	want := "v5: hongguo-v5: unavailable: v5: pure: rejected native: response-empty"
-	if got := chainFailureDiagnostic(v5, nil); got != want {
-		t.Fatalf("只有 v5 失败: got %q, want %q", got, want)
-	}
-	got := chainFailureDiagnostic(errors.New("v5 down"), errors.New("appchain: empty"))
-	if want := "v5: v5 down · appchain: appchain: empty"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	long := chainFailureDiagnostic(errors.New(strings.Repeat("x", 500)), nil)
-	if len(long) != len("v5: ")+240 {
-		t.Fatalf("单环节原因应截断到 240 字节，实际 %d", len(long))
+func TestPlaybackChannelErrorBoundsDiagnostic(t *testing.T) {
+	err := fmt.Errorf("%w: response\n%s", ErrV5Unavailable, strings.Repeat("x", 500))
+	m := errorJSON(playbackChannelError(context.Background(), "v5", err))
+	diag := m["diagnostic"].(string)
+	if len(diag) != len("v5: ")+240 || !strings.Contains(diag, "response ") || strings.Contains(diag, "\n") {
+		t.Fatalf("应保留单行诊断并限制长度: %q", diag)
 	}
 }

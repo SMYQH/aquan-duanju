@@ -5,14 +5,31 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   final source = File('lib/screens/player_screen.dart').readAsStringSync();
 
-  test('显式访问限制直接呈现，普通取址失败仍可回退', () {
+  test('主播放、预取和重解析统一使用当前配置的通道', () {
     final start = source.indexOf('Future<void> _openEpisode(');
     final end = source.indexOf('Future<void> _playStream(', start);
     final body = source.substring(start, end);
     expect(body, contains('if (playbackStopsLookup(e)) rethrow;'));
+    expect(body, contains('await api.resolvePlaybackWeb('));
+    expect(body, isNot(contains('await api.resolvePlayback(')));
+
+    final prefetchStart = source.indexOf('Future<void> _prefetchEpisode(');
+    final prefetchEnd = source.indexOf(
+      'void _prefetchNextDanmaku(',
+      prefetchStart,
+    );
     expect(
-      body.indexOf('if (playbackStopsLookup(e)) rethrow;'),
-      lessThan(body.indexOf('await api.resolvePlayback(ep.id)')),
+      source.substring(prefetchStart, prefetchEnd),
+      isNot(contains('api.resolvePlayback(')),
+    );
+    final retryStart = source.indexOf('Future<bool> _tryReResolve()');
+    final retryEnd = source.indexOf(
+      'void _cancelQualityUpgradeProbe()',
+      retryStart,
+    );
+    expect(
+      source.substring(retryStart, retryEnd),
+      isNot(contains('api.resolvePlayback(')),
     );
   });
 
@@ -36,24 +53,15 @@ void main() {
     expect(open, contains('await api.restoreMissingPlaybackProfile();'));
   });
 
-  test('解析链失败日志带上诊断附注（v5 失败原因不再丢失）', () {
-    // 11-26：整条链都失败时 Go 侧把 v5 原因挂在异常的 diagnostic 上；日志若仍
-    // 写 `$e`，原因到不了日志，事后只剩 webplay 的 403。
-    final start = source.indexOf('Future<void> _openEpisode(');
-    final end = source.indexOf('Future<void> _playStream(', start);
-    final body = source.substring(start, end);
-    expect(
-      body,
-      contains('回落旧接口: \${errorLogText(e)}'),
-      reason: 'webplay 取流失败日志必须带上诊断附注',
-    );
-    expect(body, isNot(contains(r'回落旧接口: $e')), reason: '不得再直接写 \$e（会丢诊断）');
+  test('取流失败保留诊断，随机播放和下载沿用同一通道', () {
+    expect(source, contains(r'${errorLogText(e)}'));
 
     final feed = File('lib/screens/random_feed_screen.dart').readAsStringSync();
-    expect(
-      feed,
-      contains('回落旧接口：\${errorLogText(e)}'),
-      reason: '随机播放的取流失败日志同样要带上诊断附注',
-    );
+    expect(feed, contains(r'取流失败：${errorLogText(e)}'));
+    expect(feed, isNot(contains('api.resolvePlayback(episodeId)')));
+
+    final download = File('lib/core/download_service.dart').readAsStringSync();
+    expect(download, contains('api.resolvePlaybackWeb('));
+    expect(download, isNot(contains('api.resolvePlayback(ep.id)')));
   });
 }

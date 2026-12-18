@@ -125,6 +125,37 @@ class CapturingCompatTransport implements CastTransport, CastCompatTransport {
 }
 
 void main() {
+  test('older playback page cannot detach the current cast callbacks', () {
+    final controller = CastController();
+    addTearDown(controller.dispose);
+    final first = Object();
+    final second = Object();
+    var reconnects = 0;
+    controller.bindPlaybackCallbacks(
+      first,
+      remoteStopped: (_, _) {},
+      autoReconnected: () => fail('first page callback should be replaced'),
+      sessionLost: (_) {},
+    );
+    controller.bindPlaybackCallbacks(
+      second,
+      remoteStopped: (_, _) {},
+      autoReconnected: () => reconnects++,
+      sessionLost: (_) {},
+    );
+    controller.unbindPlaybackCallbacks(first);
+    controller.onAutoReconnected?.call();
+    expect(reconnects, 1);
+    expect(controller.onRemoteStopped, isNotNull);
+    expect(controller.onSessionLost, isNotNull);
+
+    controller.unbindPlaybackCallbacks(second);
+    expect(controller.onAutoReconnected, isNull);
+    expect(controller.onRemoteStopped, isNull);
+    expect(controller.onSessionLost, isNull);
+  });
+
+
   test('castTo：connecting → casting，先 setUri 后 play', () async {
     final transport = FakeTransport();
     final controller = CastController(transportFactory: (_) => transport);

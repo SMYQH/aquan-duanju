@@ -56,14 +56,13 @@ void main() {
       expect(e.friendlyText, isNot(contains('匿名访问上限')));
     });
 
-    test('游客墙码准确说明仅前 5 集且需登录', () {
+    test('旧核心的登录错误提示与现行登录错误一致', () {
       final e = AquaException(
         code: AquaCode.webLoginRequired,
         message: 'webplay: login required',
         retryable: false,
       );
-      expect(e.friendlyText, contains('前 5 集'));
-      expect(e.friendlyText, contains('登录'));
+      expect(e.friendlyText, '该内容需要登录，请在红果 App 登录后观看');
     });
 
     test('源站封锁码说明非本机问题，不误导重置设备或换线路', () {

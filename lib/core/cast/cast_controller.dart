@@ -395,6 +395,27 @@ class CastController extends ChangeNotifier {
   /// 页注入（与 [onRemoteStopped] 同一注入模式；SnackBar 全局可见，投屏面板
   /// 开与不开都显示）；未注入 = 只记诊断时间线。
   void Function()? onAutoReconnected;
+  Object? _playbackCallbackOwner;
+
+  void bindPlaybackCallbacks(
+    Object owner, {
+    required void Function(CastTarget, Duration) remoteStopped,
+    required void Function() autoReconnected,
+    required void Function(CastTarget) sessionLost,
+  }) {
+    _playbackCallbackOwner = owner;
+    onRemoteStopped = remoteStopped;
+    onAutoReconnected = autoReconnected;
+    onSessionLost = sessionLost;
+  }
+
+  void unbindPlaybackCallbacks(Object owner) {
+    if (!identical(_playbackCallbackOwner, owner)) return;
+    _playbackCallbackOwner = null;
+    onRemoteStopped = null;
+    onAutoReconnected = null;
+    onSessionLost = null;
+  }
 
   /// 中断自动恢复的可达性复检挂点（R2）：默认实现 GET DLNA 描述 URL / 无
   /// 描述 URL 的协议按端口 TCP 探活（见 `_probeTargetReachable`）。测试注入

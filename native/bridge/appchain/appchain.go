@@ -16,9 +16,7 @@
 //     经 vendor P8 导出），不带 gorgon/helios/medusa（11-10 对照实测多余头=空响应）；
 //   - 设备持久化复用；首次创建档案后等待设备信息同步。
 //
-// 生态故障期本链路会持续空响应（预期行为）：熔断器连续全空 2 轮后暂停 30 分钟，
-// 到点自动恢复尝试——不阻塞 web 主通道（webplay），坏时零伤害，服务端放风时
-// 自动获得全集。
+// 熔断器连续全空 2 轮后暂停 30 分钟。此通道由运行时配置显式启用。
 package appchain
 
 import (
@@ -34,8 +32,7 @@ import (
 )
 
 // ErrUnavailable 表示匿名链路整体不可用（全集群空响应/注册失败/熔断中）。
-// 调用方（core.resolvePlaybackWeb）把它丢弃并返回 web 通道原错误，保持
-// WEB_LOGIN_REQUIRED 等既有文案契约。
+// 调用方将其分类为暂时无播放地址。
 var ErrUnavailable = errors.New("appchain: anonymous playback unavailable")
 
 const (
@@ -80,8 +77,7 @@ func noteSuccess() {
 // Resolve 用 App 匿名链路解析一集的播放模型。
 // profilePath 是 SDK 设备档案路径（本包设备文件落同目录 aquan_appchain_device.json；
 // 空串=仅进程内缓存，测试/diag 用）。成功返回模型与内容密钥（明文模型密钥为空、
-// 无错误）；派生密钥失败时返回模型 + 错误（core 层写 ContentKeyError，与 webplay
-// 语义一致）；链路整体不可用返回 ErrUnavailable。
+// 无错误）；派生密钥失败时返回模型与错误。链路整体不可用返回 ErrUnavailable。
 func Resolve(ctx context.Context, client *http.Client, profilePath, episodeID string) (*model.Playback, model.ContentKey, error) {
 	if !validID(episodeID) {
 		return nil, model.ContentKey{}, fmt.Errorf("appchain: invalid episode ID")

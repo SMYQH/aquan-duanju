@@ -61,13 +61,16 @@ void main() {
     final start = source.indexOf('Future<void> _prefetchEpisode(int index)');
     final end = source.indexOf('/// 预取下一集弹幕', start);
     final body = source.substring(start, end);
-    expect(body, contains('if (playbackStopsLookup(error)) return;'));
+    expect(body, contains('catch (_)'));
+    expect(body, contains('return;'));
+    expect(body, isNot(contains('rethrow')));
+    expect(body, contains('下一集取址失败，15秒后再试'));
     expect(body, contains('generation == _prefetchGeneration'));
     expect(body, contains('_prefetched[index] = resolved;'));
-    expect(source, contains('_prefetchFirst() => _prefetchEpisode(_index);'));
+    expect(source, contains('_prefetchFirst() => _warmAdjacent(_index);'));
     expect(
       source,
-      contains('_prefetchNext(int index) => _prefetchEpisode(index + 1);'),
+      contains('_prefetchNext(int index) => _warmAdjacent(index + 1);'),
     );
     // 复用既有命中机制：_openEpisode 取 _prefetched 且校验有效期。
     expect(source, contains('prefetchUsable(cached, DateTime.now())'));

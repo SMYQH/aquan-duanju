@@ -32,7 +32,7 @@ void main() {
     }
   });
 
-  test('访问限制停止取址，网络抖动和无播放模型允许回退', () {
+  test('访问限制停止取址，网络抖动和无播放模型允许重试', () {
     for (final code in [
       AquaCode.anonymousLimited,
       AquaCode.deviceRejected,

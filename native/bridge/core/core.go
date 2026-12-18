@@ -20,21 +20,19 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/beilunyang/openhongguo/adapters"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 	"github.com/wjsqqj/aquan-core/appchain"
 	"github.com/wjsqqj/aquan-core/hongguov5"
-	"github.com/wjsqqj/aquan-core/webplay"
 )
 
 // Version 是核心版本，构建时用 -ldflags "-X github.com/wjsqqj/aquan-core/core.Version=x.y.z" 注入。
 var Version = "0.0.0-dev"
 
 // playbackChannel 是远程配置下发的取址通道（进程级，支持运行时切换）。
-// 取值：""（默认，全链 v5 → webplay → appchain）、"v5"、"webplay"、"appchain"。
+// 取值："" 或 "v5"（默认取流），"appchain"（显式启用）。
 // 只决定向哪个接口要地址，不改变签名方式。
 var (
 	playbackChannelMu sync.RWMutex
@@ -45,7 +43,7 @@ func setPlaybackChannel(v string) {
 	playbackChannelMu.Lock()
 	defer playbackChannelMu.Unlock()
 	switch v {
-	case "v5", "webplay", "appchain":
+	case "v5", "appchain":
 		playbackChannel = v
 	default:
 		playbackChannel = ""
@@ -301,7 +299,7 @@ type playbackResult struct {
 	ContentKey      *model.ContentKey `json:"contentKey,omitempty"`
 	ContentKeyError map[string]any    `json:"contentKeyError,omitempty"`
 	DowngradeError  string            `json:"downgradeError,omitempty"`
-	// Channel 记录这条模型实际来自哪条通道（v5 / webplay / appchain / app-sdk），
+	// Channel 记录这条模型实际来自哪条通道（v5 / appchain / app-sdk），
 	// 成功路径也要留痕：否则「某集只有 720p」「只回 3 轨」无法从日志定位。
 	Channel string `json:"channel,omitempty"`
 }
@@ -455,7 +453,7 @@ var methods = map[string]method{
 		return map[string]any{"applied": true, "signer": "local"}, nil
 	},
 	// configurePlaybackChannel 运行时切换取址通道（来自远程 runtime 配置）。
-	// 参数 JSON：[{"channel":""}]；"" = 全链，v5/webplay/appchain = 只走该通道。
+	// 参数 JSON：[{"channel":""}]；"" 和 v5 为默认取流，appchain 为显式选择。
 	"configurePlaybackChannel": func(ctx context.Context, c *sdk.Client, a []json.RawMessage) (any, error) {
 		var opts struct {
 			Channel string `json:"channel"`
@@ -533,100 +531,31 @@ var methods = map[string]method{
 		}
 		return playbackResult{Playback: pb, DowngradeError: downgradeErr, Channel: "app-sdk"}, nil
 	}),
-	// resolvePlaybackWeb 解析链（2026-11-17 翻转为 v5 主通道）：
-	// ① v5 sidecar 主通道——mssdk 设备令牌 + v5 签名，匿名全目录（含第 6 集
-	//    起）且一次返回 5 轨（360p-1080p；web 通道封顶 720p），会话持久化后
-	//    热路径 ~1-2s；
-	// ② 官网 protected/play-info（第 1-5 集快路径 + fallback 明文回退）；
-	// ③ 旧 App 匿名链路（多集群轮换，生态故障期空响应、熔断自动暂停）。
-	// 任一成功即返回；失败链静默丢弃、返回最后一个错误（WEB_LOGIN_REQUIRED
-	// 等文案契约不变）；整条链都失败时，被丢弃的 v5 / appchain 原因挂进错误
-	// 信封的 diagnostic 字段（只进日志）。args = [seriesID, episodeID, definition]。
+	// 保留 resolvePlaybackWeb 的 FFI 方法名与参数形状。默认走 v5；
+	// appchain 只响应明确的通道配置。
 	"resolvePlaybackWeb": func(ctx context.Context, c *sdk.Client, a []json.RawMessage) (any, error) {
 		var seriesID, episodeID, definition string
 		if err := args3(a, &seriesID, &episodeID, &definition); err != nil {
 			return nil, err
 		}
-		// 远程通道配置：只决定启停哪些 leg，不改变签名/解析。
-		// ""（默认）时三个 leg 全部启用，逐项等于既有行为。
-		ch := currentPlaybackChannel()
-		tryV5 := ch == "" || ch == "v5"
-		tryWeb := ch == "" || ch == "webplay"
-		tryApp := ch == "" || ch == "appchain"
+		if currentPlaybackChannel() == "appchain" {
+			pb, key, err := appchain.Resolve(ctx, nil, profilePathOf(c), episodeID)
+			if err != nil {
+				return nil, playbackChannelError(ctx, "appchain", err)
+			}
+			result := playbackResult{Playback: pb, Channel: "appchain"}
+			if key.Hex != "" {
+				result.ContentKey = &key
+			}
+			return result, nil
+		}
 
-		// verr 提到外层作用域：webplay / appchain 回退成功时把被丢弃的 v5
-		// 失败摘要标注进 DowngradeError（诊断「为什么只有 720p」，11-22 事故）。
-		var vpb *model.Playback
-		var vkey model.ContentKey
-		var vsrc string
-		var verr error
-		if tryV5 {
-			vpb, vkey, vsrc, verr = resolveViaV5(ctx, c, episodeID)
-			if verr == nil {
-				// Channel 细分为 v5-native / v5-pure / v5-sidecar：成功路径也要
-				// 能看出这一集是谁取的，否则无法判断纯 Go 兜底是否真的生效。
-				result := playbackResult{Playback: vpb, Channel: "v5-" + vsrc}
-				if vkey.Hex != "" {
-					result.ContentKey = &vkey
-				}
-				return result, nil
-			}
-		} else {
-			verr = fmt.Errorf("channel %q disabled", ch)
-		}
-		if !tryWeb && !tryApp {
-			return nil, withDiagnostic(verr, "playback channel "+ch+" only")
-		}
-		if !tryWeb {
-			// 只允许 appchain：直接走第三兜底。
-			apb, akey, aerr := appchain.Resolve(ctx, nil, profilePathOf(c), episodeID)
-			if aerr == nil {
-				result := playbackResult{Playback: apb, Channel: "appchain"}
-				result.DowngradeError = v5DowngradeNote(verr)
-				if akey.Hex != "" {
-					result.ContentKey = &akey
-				}
-				return result, nil
-			}
-			return nil, withDiagnostic(aerr, chainFailureDiagnostic(verr, aerr))
-		}
-		pb, key, err := webplay.Resolve(ctx, nil, seriesID, episodeID, definition)
-		// 偶发空 body（限流/抖动）短暂重试一次；403 游客墙立即返回，不重试。
-		if errors.Is(err, webplay.ErrEmptyPlayback) {
-			select {
-			case <-ctx.Done():
-			case <-time.After(400 * time.Millisecond):
-			}
-			pb, key, err = webplay.Resolve(ctx, nil, seriesID, episodeID, definition)
-		}
-		if errors.Is(err, webplay.ErrLoginRequired) ||
-			errors.Is(err, sdk.ErrAuthenticationRequired) ||
-			errors.Is(err, sdk.ErrRateLimited) {
-			return nil, withDiagnostic(err, chainFailureDiagnostic(verr, nil))
-		}
-		if err != nil && pb == nil && tryApp {
-			// 旧 App 匿名链路第三兜底：失败同样丢弃、返回 web 通道原错误。
-			apb, akey, aerr := appchain.Resolve(ctx, nil, profilePathOf(c), episodeID)
-			if aerr == nil {
-				result := playbackResult{Playback: apb, Channel: "appchain"}
-				result.DowngradeError = v5DowngradeNote(verr)
-				if akey.Hex != "" {
-					result.ContentKey = &akey
-				}
-				return result, nil
-			}
-			// 整条链都失败：被丢弃的 v5 / appchain 原因挂进 diagnostic（只进
-			// 日志）；对外的 code / message / retryable 仍是 web 通道原错误。
-			return nil, withDiagnostic(err, chainFailureDiagnostic(verr, aerr))
-		}
-		if pb == nil {
-			return nil, withDiagnostic(fmt.Errorf("webplay: no playback model"), chainFailureDiagnostic(verr, nil))
-		}
-		result := playbackResult{Playback: pb, Channel: "webplay"}
-		result.DowngradeError = v5DowngradeNote(verr)
+		pb, key, source, err := resolveViaV5(ctx, c, episodeID)
 		if err != nil {
-			result.ContentKeyError = errorJSON(err)
-		} else if key.Hex != "" {
+			return nil, playbackChannelError(ctx, "v5", err)
+		}
+		result := playbackResult{Playback: pb, Channel: "v5-" + source}
+		if key.Hex != "" {
 			result.ContentKey = &key
 		}
 		return result, nil
@@ -841,8 +770,6 @@ var errorCodes = []struct {
 	{ErrRelayNoSession, "CAST_RELAY_NO_SESSION"},
 	{ErrRelayInternal, "CAST_RELAY_INTERNAL"},
 	{ErrDesktopUnsupported, "CAST_DESKTOP_UNSUPPORTED"},
-	// 官网 play-info 游客墙：未登录仅前 5 集可看，后段返回 403。
-	{webplay.ErrLoginRequired, "WEB_LOGIN_REQUIRED"},
 	{ErrSourceBlocked, "SOURCE_BLOCKED"},
 }
 
@@ -863,7 +790,24 @@ func allStreamsBytevc2(pb *model.Playback) bool {
 	return true
 }
 
-// chainDiagnostic 给错误挂上「整条解析链都失败时被静默丢弃的中间环节原因」。
+// playbackChannelError 将取不到模型与明确的访问限制区分开。
+func playbackChannelError(ctx context.Context, channel string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, sdk.ErrAuthenticationRequired) ||
+		errors.Is(err, sdk.ErrDeviceRejected) ||
+		errors.Is(err, sdk.ErrChallengeRequired) ||
+		errors.Is(err, sdk.ErrRateLimited) {
+		return err
+	}
+	if errors.Is(err, ErrV5Unavailable) || errors.Is(err, appchain.ErrUnavailable) {
+		return withDiagnostic(sdk.ErrPlaybackUnavailable, channel+": "+oneLineReason(err, 240))
+	}
+	return err
+}
+
+// chainDiagnostic 给错误附上仅供日志记录的通道诊断。
 // 只进错误信封的 diagnostic 字段（日志用）；code / message / retryable 仍由
 // 被包装的错误决定，文案与重试契约不变。
 type chainDiagnostic struct {

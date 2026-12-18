@@ -297,8 +297,5 @@ func TestV5JoinFlightOutcomes(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("超时后应立即返回，实际等了 %v", elapsed)
 		}
-		if note := v5DowngradeNote(err); !strings.Contains(note, "in-flight-wait-timeout") {
-			t.Fatalf("降级摘要应保留超时原因: %q", note)
-		}
 	})
 }

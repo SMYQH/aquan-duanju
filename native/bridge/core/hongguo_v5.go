@@ -15,7 +15,7 @@ package core
 // 现成），后续可用 unicorn cgo 转 Go 内嵌。
 //
 // 出错语义：sidecar 任何失败（python 缺失/超时/协议拒绝）一律静默回退，由调用方
-// 返回 web 通道原错误——WEB_LOGIN_REQUIRED 文案与重试契约不变。
+// 将取流失败原因交给调用方诊断。
 
 import (
 	"context"
@@ -35,10 +35,10 @@ import (
 )
 
 const (
-	sidecarTimeout    = 90 * time.Second  // 冷启动（素材缺失时含 APK 分段下载）+ 模拟 + 请求
-	sidecarWarmBudget = 30 * time.Second  // 热路径预算（会话就绪时）
-	sidecarFailStreak = 3                 // 连续失败 N 次 → 熔断
-	sidecarBreakerFor = 10 * time.Minute  // 熔断时长（v5 是活通道，熔断窗口比旧 appchain 短）
+	sidecarTimeout    = 90 * time.Second // 冷启动（素材缺失时含 APK 分段下载）+ 模拟 + 请求
+	sidecarWarmBudget = 30 * time.Second // 热路径预算（会话就绪时）
+	sidecarFailStreak = 3                // 连续失败 N 次 → 熔断
+	sidecarBreakerFor = 10 * time.Minute // 熔断时长（v5 是活通道，熔断窗口比旧 appchain 短）
 
 	// v5JoinBudget 是同集在途解析的等待上限：持票方迟迟不出结果时，等待方到点
 	// 仍按「v5 不可用」回退，不无限期挡住开播。取值覆盖纯 Go 热路径（0.3-0.5s）
@@ -69,41 +69,6 @@ func oneLineReason(err error, max int) string {
 		s = s[:max]
 	}
 	return s
-}
-
-// v5DowngradeNote 把被丢弃的 v5 失败原因压成一行短摘要，供回退结果标注
-// DowngradeError（诊断「为什么只有 720p」）；nil 返回空串不标注。
-func v5DowngradeNote(err error) string {
-	if err == nil {
-		return ""
-	}
-	return "v5 unavailable: " + oneLineReason(err, 160)
-}
-
-// chainFailureDiagnostic 汇总整条解析链都失败时被静默丢弃的中间环节原因
-// （v5、旧 appchain），挂进错误信封的 diagnostic 字段（见 withDiagnostic）。
-// 主错误（web 通道原错误）已在 message 里，这里不重复。
-//
-// 背景（11-26）：整条链都失败时只对外返回 web 通道原错误，v5 为什么失败无从
-// 得知——日志里只剩「webplay 取流失败，回落旧接口: …403」，两次「选集先失败
-// 再成功」因此判断不了原因。
-func chainFailureDiagnostic(vErr, aErr error) string {
-	var b strings.Builder
-	for _, leg := range []struct {
-		name string
-		err  error
-	}{{"v5", vErr}, {"appchain", aErr}} {
-		if leg.err == nil {
-			continue
-		}
-		if b.Len() > 0 {
-			b.WriteString(" · ")
-		}
-		b.WriteString(leg.name)
-		b.WriteString(": ")
-		b.WriteString(oneLineReason(leg.err, 240))
-	}
-	return b.String()
 }
 
 var (
@@ -280,7 +245,7 @@ func v5Resolve(ctx context.Context, c *sdk.Client, profilePath, episodeID string
 	pb, key, source, err = resolve(ctx, c, profilePath, episodeID)
 	if err != nil {
 		v5NoteFail()
-		err = fmt.Errorf("%w: %v", ErrV5Unavailable, err)
+		err = fmt.Errorf("%w: %w", ErrV5Unavailable, err)
 		return nil, model.ContentKey{}, "", err
 	}
 	v5NoteOK()
@@ -654,9 +619,7 @@ func resolveTabGetV5(ctx context.Context, c *sdk.Client, episodeID string) (*mod
 	return pb, key, nil
 }
 
-// v5Exhausted 把「整条 v5 链都拿不到模型」标成设备级错误：上层
-// callWithDeviceHeal 会换一台匿名设备并重跑一次（服务端对每台设备有配额，
-// 空模型常是设备被限而非接口下线）。原始原因保留在消息里，便于诊断。
+// v5Exhausted 汇总 v5 各取流请求失败时的诊断原因。
 func v5Exhausted(format string, args ...any) error {
 	return fmt.Errorf("%w: v5: %s", sdk.ErrAnonymousLimited, fmt.Sprintf(format, args...))
 }

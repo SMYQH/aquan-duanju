@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -60,18 +62,57 @@ abstract class PlayerEngine {
 /// media_kit（libmpv）实现。
 class MpvPlayerEngine implements PlayerEngine {
   MpvPlayerEngine({PlayerConfiguration? configuration})
-      : _player = Player(
-          configuration: configuration ??
-              const PlayerConfiguration(logLevel: MPVLogLevel.warn),
-        ) {
+    : _player = Player(
+        configuration:
+            configuration ??
+            const PlayerConfiguration(logLevel: MPVLogLevel.warn),
+      ) {
     videoController = VideoController(_player);
-    _seekGate = SeekGate(
-      run: _player.seek,
-      onEvent: _onSeekEvent,
-    );
+    _seekGate = SeekGate(run: _player.seek, onEvent: _onSeekEvent);
   }
 
   final Player _player;
+  Future<void>? _closing;
+  int _operation = 0;
+  bool _androidFallbackConfigured = false;
+  static const _videoChannel = MethodChannel(
+    'com.alexmercerind/media_kit_video',
+  );
+
+  /// The number of Windows texture frames submitted by this player.
+  Future<int?> textureFrameCount() async {
+    if (!Platform.isWindows || _closing != null) return null;
+    try {
+      final count = await _videoChannel.invokeMethod<int>(
+        'VideoOutputManager.FrameCount',
+        {'handle': (await _player.handle).toString()},
+      );
+      return count != null && count >= 0 ? count : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Waits until this player has presented a new Windows texture frame.
+  /// [baseline] is the [textureFrameCount] future captured before open.
+  Future<void> recordNextTextureFrame({
+    required Future<int?> baseline,
+    required Stopwatch watch,
+    required bool Function() cancelled,
+    required void Function(int elapsedMs) onPresented,
+  }) async {
+    if (!Platform.isWindows) return;
+    final previous = await baseline ?? 0;
+    while (!cancelled() && watch.elapsed < const Duration(seconds: 20)) {
+      final frames = await textureFrameCount();
+      if (cancelled()) return;
+      if (frames != null && frames > previous && (state.width ?? 0) > 0) {
+        onPresented(watch.elapsedMilliseconds);
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
 
   @override
   late final VideoController videoController;
@@ -81,14 +122,18 @@ class MpvPlayerEngine implements PlayerEngine {
 
   /// breadcrumb 节流：发起/完成 800ms 内只记一条（拖动几十连发不刷屏），
   /// 异常/忽略不节流。
-  void _onSeekEvent(SeekGateEvent event, Duration position, Object? error,
-      StackTrace? stack) {
+  void _onSeekEvent(
+    SeekGateEvent event,
+    Duration position,
+    Object? error,
+    StackTrace? stack,
+  ) {
     final ms = position.inMilliseconds;
     switch (event) {
       case SeekGateEvent.dispatch:
         ErrorLog.instance.record('播放', 'seek 发起 → ${ms}ms');
       case SeekGateEvent.applied:
-        ErrorLog.instance.record('播放', 'seek 完成 → ${ms}ms');
+        ErrorLog.instance.record('播放', 'seek 调用返回 → ${ms}ms');
       case SeekGateEvent.ignored:
         // 未就绪被忽略：通常是换源/关闭后残存的进度条事件。
         ErrorLog.instance.record('播放', 'seek 忽略（播放器未就绪）→ ${ms}ms');
@@ -110,9 +155,21 @@ class MpvPlayerEngine implements PlayerEngine {
 
   @override
   Future<void> open(Media media, {bool play = true}) async {
+    if (_closing != null) return;
+    final operation = ++_operation;
+    _seekGate.close();
+    if (Platform.isAndroid && !_androidFallbackConfigured) {
+      // libmpv can switch from MediaCodec to its software decoder in place.
+      try {
+        await setProperty('hwdec-software-fallback', 'yes');
+        _androidFallbackConfigured = true;
+      } catch (_) {
+        // Keep playback available on builds without this option.
+      }
+    }
+    if (_closing != null || operation != _operation) return;
     await _player.open(media, play: play);
-    // open 成功才算「可 seek」：之前的目标一律不补发（位置已由 open 决定）。
-    _seekGate.open();
+    if (_closing == null && operation == _operation) _seekGate.open();
   }
 
   @override
@@ -126,6 +183,8 @@ class MpvPlayerEngine implements PlayerEngine {
 
   @override
   Future<void> stop() async {
+    if (_closing != null) return;
+    _operation++;
     _seekGate.close();
     await _player.stop();
   }
@@ -140,8 +199,7 @@ class MpvPlayerEngine implements PlayerEngine {
   Future<void> setRate(double rate) => _player.setRate(rate);
 
   @override
-  Future<void> setAudioTrack(AudioTrack track) =>
-      _player.setAudioTrack(track);
+  Future<void> setAudioTrack(AudioTrack track) => _player.setAudioTrack(track);
 
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) =>
@@ -180,15 +238,15 @@ class MpvPlayerEngine implements PlayerEngine {
   Future<Uint8List?> screenshot({
     String format = 'image/png',
     bool includeLibassSubtitles = true,
-  }) =>
-      _player.screenshot(
-        format: format,
-        includeLibassSubtitles: includeLibassSubtitles,
-      );
+  }) => _player.screenshot(
+    format: format,
+    includeLibassSubtitles: includeLibassSubtitles,
+  );
 
   @override
-  Future<void> dispose() async {
+  Future<void> dispose() {
+    _operation++;
     _seekGate.close();
-    await _player.dispose();
+    return _closing ??= _player.dispose();
   }
 }

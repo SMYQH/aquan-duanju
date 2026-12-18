@@ -55,7 +55,7 @@ void main() {
       );
 
       final int first = block.indexOf('setRate(_effectiveRate)');
-      final int open = block.indexOf('_engine.open(');
+      final int open = block.indexOf('await _openMediaAt(');
       final int last = block.lastIndexOf('setRate(_effectiveRate)');
       expect(open, greaterThan(first), reason: '${entry.key} 开播前先设速率');
       expect(last, greaterThan(open), reason: '${entry.key} open 后再补一次');

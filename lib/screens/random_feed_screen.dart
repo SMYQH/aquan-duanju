@@ -849,34 +849,23 @@ class _ActiveVideoState extends State<_ActiveVideo> {
   }
 }
 
-/// 随机页的取流路线：与播放器页保持一致，官网 play-info（DASH 双轨）优先，
-/// 失败或空流才回落旧 App 取流接口。
-///
-/// 旧接口自 2026-10-15 起对第三方客户端返回空 body（`anonymous response was
-/// empty`）。随机页此前只走旧接口，所以整池 100% 报 `PLAYBACK_UNAVAILABLE`，
-/// 而手动搜索播放走的是 webplay → 能正常开播——这就是「随机看不了、手动能看」
-/// 的真正分叉点（2026-11-17 实测日志 5/5 部均空响应）。
+/// 随机页使用与播放器相同的取流通道。
 Future<PlaybackResult> _resolveFeedPlayback(
   AquaApi api,
   String seriesId,
   String episodeId,
   String quality,
 ) async {
-  // 官网通道的清晰度只认 480p / 720p 两档；随机页没有清晰度选择，按默认档映射。
   final definition = quality == '480p' || quality == 'worst' ? '480p' : '720p';
   try {
-    final web = await api.resolvePlaybackWeb(
+    return await api.resolvePlaybackWeb(
       seriesId,
       episodeId,
       definition: definition,
     );
-    if (web.playback.streams.isNotEmpty) return web;
   } catch (e, st) {
-    // 游客墙（未登录仅前 5 集）：回落旧接口也不会恢复，直接把准确错误交给上层。
-    if (e is AquaException && e.code == AquaCode.webLoginRequired) rethrow;
-    // 整条链都失败时 Go 侧把 v5 的失败原因挂在异常上，这里要带进日志。
     ErrorLog.instance
-        .record('随机播放', 'webplay 取流失败，回落旧接口：${errorLogText(e)}', st);
+        .record('随机播放', '取流失败：${errorLogText(e)}', st);
+    rethrow;
   }
-  return api.resolvePlayback(episodeId);
 }

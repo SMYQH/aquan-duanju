@@ -43,6 +43,8 @@ class VideoOutputManager {
   // Destroys the |VideoOutput| with given handle.
   void Dispose(int64_t handle);
 
+  int64_t FrameCount(int64_t handle);
+
   ~VideoOutputManager();
 
  private:

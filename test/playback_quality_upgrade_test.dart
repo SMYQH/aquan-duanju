@@ -4,7 +4,6 @@ import 'package:aquan_duanju/core/playback_quality_upgrade.dart';
 void main() {
   group('shouldProbeQualityUpgrade', () {
     test('降级回退通道值得探测（含空白容差）', () {
-      expect(shouldProbeQualityUpgrade('webplay'), isTrue);
       expect(shouldProbeQualityUpgrade('appchain'), isTrue);
       expect(shouldProbeQualityUpgrade(' appchain '), isTrue,
           reason: '前后空白应 trim 后再判定');
@@ -18,6 +17,7 @@ void main() {
           reason: '空通道多为老档案/本地，档位语义不可靠');
       expect(shouldProbeQualityUpgrade(''), isFalse);
       expect(shouldProbeQualityUpgrade('app-sdk'), isFalse);
+      expect(shouldProbeQualityUpgrade('webplay'), isFalse);
     });
   });
 

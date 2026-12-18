@@ -47,6 +47,13 @@ void VideoOutputManager::Dispose(int64_t handle) {
   }).detach();
 }
 
+int64_t VideoOutputManager::FrameCount(int64_t handle) {
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return -1;
+  const auto output = video_outputs_.find(handle);
+  return output == video_outputs_.end() ? -1 : output->second->frame_count();
+}
+
 VideoOutputManager::~VideoOutputManager() {
   std::lock_guard<std::mutex> lock(mutex_);
   // |VideoOutput| destructor will do the relevant cleanup.
